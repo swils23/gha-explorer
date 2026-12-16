@@ -19,7 +19,7 @@ GitHub REST API (no `gh` needed — see `resolve_token()` for how it signs in),
 caching results in SQLite. On subsequent launches, cached data displays
 immediately and only new runs are fetched from the API.
 
-Data (cache.db, log) lives in a per-user directory — see `data_dir()`; override
+Data (gha-explorer.db, log) lives in a per-user directory — see `data_dir()`; override
 with GHA_EXPLORER_HOME. INFO+ log lines also stream to the in-app Status tab.
 """
 from __future__ import annotations
@@ -33,31 +33,37 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
-from bisect import bisect_left
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import mean, median, stdev
 
+from rich.cells import cell_len, chop_cells
 from rich.console import Group as RichGroup
+from rich.segment import Segment
 from rich.style import Style as RichStyle
+from rich.terminal_theme import TerminalTheme
 from rich.text import Text as RichText
-
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.color import Color
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.message import Message
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
+from textual.strip import Strip
 from textual.theme import Theme
 from textual.widgets import (
     Button,
@@ -82,10 +88,10 @@ from textual.widgets.selection_list import Selection
 from textual.worker import Worker, WorkerState, get_current_worker
 
 # ---------------------------------------------------------------------------
-# Data directory — where cache.db and the log live
+# Data directory — where gha-explorer.db and the log live
 # ---------------------------------------------------------------------------
 
-__version__ = "0.1.8"
+__version__ = "0.2.0"
 
 DB_FILENAME = "gha-explorer.db"      # runs cache + settings + notes
 LEGACY_DB_FILENAME = "cache.db"      # original (pre-release) name, renamed on first launch
@@ -96,7 +102,7 @@ def data_dir() -> Path:
     """Per-user data directory.
 
     1. $GHA_EXPLORER_HOME if set.
-    2. The script's own directory if a cache.db already sits there (a checkout
+    2. The script's own directory if a cache already sits there (a checkout
        that has been used before — keeps existing setups working).
     3. Platform default: $XDG_DATA_HOME/gha-explorer (~/.local/share/gha-explorer)
        or %LOCALAPPDATA%/gha-explorer on Windows. This is what `uvx` installs use,
@@ -120,10 +126,25 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 PATHS_FILE = DATA_DIR / PATHS_FILENAME
 
 
+def write_private_json(path: Path, data: dict) -> None:
+    """Create with owner-only permissions, then atomically replace the old file."""
+    file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    tmp = Path(file.name)
+    try:
+        with file:
+            json.dump(data, file, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _read_paths() -> dict:
     try:
-        return json.loads(PATHS_FILE.read_text(encoding="utf-8")) if PATHS_FILE.exists() else {}
-    except Exception:
+        data = json.loads(PATHS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
         return {}
 
 
@@ -154,7 +175,7 @@ def set_db_path(path: Path) -> None:
     global CACHE_DB
     path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    PATHS_FILE.write_text(json.dumps({"db_path": str(path)}, indent=2), encoding="utf-8")
+    write_private_json(PATHS_FILE, {"db_path": str(path)})
     CACHE_DB = path
 
 
@@ -215,14 +236,14 @@ logging.getLogger().addHandler(UI_LOG)
 # ---------------------------------------------------------------------------
 
 LAVENDER = {
-    "background": "#14121C",
-    "surface": "#1B1826",
-    "panel": "#242034",
-    "primary": "#B4A3F7",
+    "background": "#10101A",
+    "surface": "#181826",
+    "panel": "#25253B",
+    "primary": "#BDAAFF",
     "secondary": "#8B7AD9",
     "accent": "#D4C4FF",
     "foreground": "#E8E4F3",
-    "success": "#86D9A6",
+    "success": "#6FE4BE",
     "warning": "#F0C674",
     "error": "#F07178",
 }
@@ -268,32 +289,46 @@ class PlotPalette:
 
     axes: tuple[int, int, int]
     series: list[tuple[int, int, int]]
-    primary_hex: str
-    success_hex: str
-    error_hex: str
-    warning_hex: str
-    muted_hex: str
+    primary: str
+    success: str
+    error: str
+    warning: str
+    muted: str
+    note_rgb: tuple[int, int, int]
+    ansi_colors: dict[str, str]
 
     @classmethod
-    def from_theme(cls, theme: Theme) -> PlotPalette:
-        primary = theme.primary
-        accent = theme.accent or primary
-        success = theme.success or "#86D9A6"
-        warning = theme.warning or "#F0C674"
-        error = theme.error or "#F07178"
-        secondary = theme.secondary or primary
+    def from_theme(cls, theme: Theme, terminal: TerminalTheme, native_ansi: bool) -> PlotPalette:
+        ansi_colors = {}
+
+        def resolve(color: str) -> str:
+            # plotext needs RGB even for themes that use native ANSI names.
+            rich_color = Color.parse(color).rich_color
+            rgb = rich_color.get_truecolor(terminal).hex
+            if native_ansi and rich_color.number is not None:
+                ansi_colors[rgb] = rich_color.name
+            return rgb
+
+        primary = resolve(theme.primary)
+        accent = resolve(theme.accent or primary)
+        success = resolve(theme.success or "#86D9A6")
+        warning = resolve(theme.warning or "#F0C674")
+        error = resolve(theme.error or "#F07178")
+        secondary = resolve(theme.secondary or primary)
+        if accent == success:
+            accent = primary
         return cls(
             axes=_hex_to_rgb("#7E7599") if theme.name == GHA_THEME.name else _hex_to_rgb(secondary),
             series=[_hex_to_rgb(c) for c in (accent, success, warning, "#7DC4F0", error, secondary)],
-            primary_hex=primary,
-            success_hex=success,
-            error_hex=error,
-            warning_hex=warning,
-            muted_hex="#A9A3BD",
+            primary=ansi_colors.get(primary, primary),
+            success=ansi_colors.get(success, success),
+            error=ansi_colors.get(error, error),
+            warning=ansi_colors.get(warning, warning),
+            muted="default" if native_ansi else "#A9A3BD" if theme.dark else "#555267",
+            note_rgb=_hex_to_rgb(error),
+            ansi_colors=ansi_colors,
         )
 
-
-DEFAULT_PALETTE = PlotPalette.from_theme(GHA_THEME)
 
 # ---------------------------------------------------------------------------
 # Sync stats — shared between the fetch thread and the UI
@@ -304,8 +339,7 @@ DEFAULT_PALETTE = PlotPalette.from_theme(GHA_THEME)
 class SyncStats:
     """Live counters for the current sync. Written by worker threads, read by the UI.
 
-    Individual attribute writes are atomic under the GIL; `snapshot()` takes the
-    lock so the UI sees a consistent view.
+    Request counters and quota samples are updated under the snapshot lock.
     """
 
     phase: str = "idle"  # idle | cache | forward | details | backfill | done | error | rate-limited
@@ -313,6 +347,8 @@ class SyncStats:
     done: int = 0
     total: int = 0
     api_calls: int = 0
+    api_unchanged: int = 0
+    api_retries: int = 0
     api_errors: int = 0
     rate_limit_retries: int = 0
     new_runs: int = 0
@@ -323,7 +359,7 @@ class SyncStats:
     last_error: str = ""
     rate_limit: dict | None = None  # {"limit", "remaining", "reset", "used"} for the core bucket
     rate_limit_checked_at: float | None = None
-    rate_limit_source: str = ""          # "headers" (authoritative) or "poll" (/rate_limit, which can lag or lie)
+    retry_at: float = 0.0
     rate_limit_wait_until: float | None = None  # epoch seconds while a worker is waiting for the reset
     stop_requested: bool = False         # set when the app exits so waiting workers give up promptly
     # First-sync panel: which steps ran, how long each took, what's left to estimate
@@ -336,10 +372,16 @@ class SyncStats:
     # job timings (newest runs first); what doesn't fit is deferred to the next sync.
     detail_budget: int | None = None   # None = uncapped (shift+R)
     detail_budget_left: int = 0
+    failed_runs: int = 0
     deferred_runs: int = 0
     history_pending: bool = False       # older history skipped this sync because the allowance is spent
     resume_at: float | None = None      # epoch: when the deferred remainder can continue
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def api_error(self, message: str) -> None:
+        with self._lock:
+            self.api_errors += 1
+            self.last_error = plain(message)[:200]
 
     def reset_for_sync(self) -> None:
         with self._lock:
@@ -358,7 +400,7 @@ class SyncStats:
             self.backfill_total = 0
             self.detail_budget = None
             self.detail_budget_left = 0
-            self.deferred_runs = 0
+            self.deferred_runs = self.failed_runs = 0
             self.history_pending = False
             self.resume_at = None
 
@@ -392,7 +434,7 @@ STATS = SyncStats()
 # ---------------------------------------------------------------------------
 
 MAX_WORKERS = 8
-RUN_LIST_LIMIT = 1000  # hard cap of `gh run list --limit`
+RUN_LIST_LIMIT = 1000  # GitHub Actions search result cap
 BACKFILL_WINDOW_DAYS = 90
 MAX_BACKFILL_WINDOWS = 80  # ~20 years; safety valve only
 GAP_DAYS = 7  # a hole this long between cached runs is checked against the API once
@@ -423,6 +465,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         )
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_run_jobs_repo ON run_jobs(repo)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pending_jobs (
+            repo TEXT NOT NULL,
+            run_id INTEGER NOT NULL,
+            raw_run TEXT NOT NULL,
+            PRIMARY KEY (repo, run_id)
+        )
+    """)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS sync_meta (
             repo TEXT PRIMARY KEY,
@@ -459,42 +509,75 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def close_cache() -> None:
+    conn = getattr(_db_local, "conn", None)
+    if conn is not None:
+        conn.close()
+        del _db_local.conn
+
+
 def _cache_conn() -> sqlite3.Connection:
     """One connection per thread, WAL mode, schema ensured once per connection.
     Reconnects if the DB path changed since this thread last connected."""
     conn = getattr(_db_local, "conn", None)
     if conn is not None and getattr(_db_local, "path", None) != str(CACHE_DB):
-        try:
-            conn.close()
-        except Exception:
-            pass
+        close_cache()
         conn = None
     if conn is None:
         CACHE_DB.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(CACHE_DB), timeout=30)
-        conn.execute("PRAGMA journal_mode=WAL")
-        _init_schema(conn)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            _init_schema(conn)
+        except BaseException:
+            conn.close()
+            raise
         _db_local.conn = conn
         _db_local.path = str(CACHE_DB)
     return conn
 
 
-def switch_db(new_path: Path) -> str:
-    """Point the app at another DB file. If it doesn't exist yet, the current DB is
-    copied there (after a WAL checkpoint) so renaming/moving is painless. The old
-    file is left in place. Returns a short description of what happened."""
-    new_path = new_path.expanduser()
-    if new_path.exists() and new_path.resolve() == CACHE_DB.resolve():
-        return "Already using that database."
-    copied = False
-    if not new_path.exists() and CACHE_DB.exists():
+def verify_database(conn: sqlite3.Connection) -> None:
+    if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
+        raise sqlite3.DatabaseError("Database failed SQLite integrity checks")
+    # Reject unrelated SQLite files before writing the path or creating tables.
+    conn.execute("SELECT run_id, repo, raw_run, raw_jobs, fetched_at FROM run_jobs LIMIT 0")
+
+
+def backup_database(target: Path) -> Path:
+    """Take a standalone snapshot including committed WAL pages. Never overwrite."""
+    source = CACHE_DB.resolve()
+    target = target.expanduser().absolute()
+    if not source.is_file():
+        raise FileNotFoundError(f"No database at {source}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db:
+        # Exclusive creation also protects a symlink or a concurrently created file.
+        os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         try:
-            _cache_conn().execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        except Exception:
-            log.debug("checkpoint before copy failed", exc_info=True)
-        new_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(CACHE_DB, new_path)
-        copied = True
+            with closing(sqlite3.connect(target)) as snapshot:
+                db.backup(snapshot)
+                snapshot.execute("PRAGMA journal_mode=DELETE")
+                verify_database(snapshot)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return target
+
+
+def switch_db(new_path: Path) -> str:
+    """Validate the destination before committing a change to the active database."""
+    new_path = new_path.expanduser().resolve()
+    if new_path == CACHE_DB.resolve():
+        return "Already using that database."
+    copied = not new_path.exists()
+    if copied:
+        backup_database(new_path)
+    else:
+        with closing(sqlite3.connect(new_path.as_uri() + "?mode=rw", uri=True)) as db:
+            if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                verify_database(db)
+            _init_schema(db)
     old = CACHE_DB
     set_db_path(new_path)
     log.info("Switched database %s -> %s (%s)", old, new_path, "copied" if copied else "existing file")
@@ -502,14 +585,19 @@ def switch_db(new_path: Path) -> str:
             if copied else f"Switched to the existing database at {new_path}.")
 
 
-def cache_get_jobs(run_id: int) -> tuple[dict, list[dict]] | None:
-    """Look up by run_id only — run IDs are globally unique in GitHub."""
-    row = _cache_conn().execute(
-        "SELECT raw_run, raw_jobs FROM run_jobs WHERE run_id = ?", (run_id,)
-    ).fetchone()
-    if row:
-        return json.loads(row[0]), json.loads(row[1])
-    return None
+def queue_runs(repo: str, runs: list[dict]) -> None:
+    """Persist a listing before dispatch so interruption never strands a hole."""
+    if not runs:
+        return
+    conn = _cache_conn()
+    with conn:
+        conn.executemany("INSERT OR REPLACE INTO pending_jobs VALUES (?, ?, ?)",
+                         ((repo, r["databaseId"], json.dumps(r)) for r in runs))
+
+
+def pending_runs(repo: str) -> list[dict]:
+    rows = _cache_conn().execute("SELECT raw_run FROM pending_jobs WHERE repo = ?", (repo,))
+    return [json.loads(row[0]) for row in rows]
 
 
 def cache_put_jobs(repo: str, run_id: int, raw_run: dict, raw_jobs: list[dict]) -> None:
@@ -519,18 +607,14 @@ def cache_put_jobs(repo: str, run_id: int, raw_run: dict, raw_jobs: list[dict]) 
             "INSERT OR REPLACE INTO run_jobs (repo, run_id, raw_run, raw_jobs, fetched_at) VALUES (?, ?, ?, ?, ?)",
             (repo, run_id, json.dumps(raw_run), json.dumps(raw_jobs), datetime.now(timezone.utc).isoformat()),
         )
-
-
-def cache_get_all_ids(repo: str) -> set[int]:
-    rows = _cache_conn().execute("SELECT run_id FROM run_jobs WHERE repo = ?", (repo,)).fetchall()
-    return {row[0] for row in rows}
+        conn.execute("DELETE FROM pending_jobs WHERE repo = ? AND run_id = ?", (repo, run_id))
 
 
 def cache_load_all(repo: str) -> list[RunData]:
     """Load all cached runs for a repo from SQLite, oldest first."""
     rows = _cache_conn().execute(
         "SELECT raw_run, raw_jobs, fetched_at FROM run_jobs WHERE repo = ?", (repo,)
-    ).fetchall()
+    )
     runs = []
     for raw_run_json, raw_jobs_json, fetched_at in rows:
         try:
@@ -552,8 +636,9 @@ def cache_summary(repo: str) -> dict:
     """Row counts + date span for the status card."""
     conn = _cache_conn()
     repo_rows, oldest, newest = conn.execute(
-        "SELECT COUNT(*), MIN(json_extract(raw_run, '$.createdAt')), MAX(json_extract(raw_run, '$.createdAt')) "
-        "FROM run_jobs WHERE repo = ?",
+        "SELECT COUNT(*), MIN(created), MAX(created) FROM ("
+        "SELECT CASE WHEN json_valid(raw_run) THEN json_extract(raw_run, '$.createdAt') END AS created "
+        "FROM run_jobs WHERE repo = ?)",
         (repo,),
     ).fetchone()
     total_rows, repos = conn.execute("SELECT COUNT(*), COUNT(DISTINCT repo) FROM run_jobs").fetchone()
@@ -564,8 +649,10 @@ def cache_summary(repo: str) -> dict:
     size = 0
     for suffix in ("", "-wal"):
         p = Path(str(CACHE_DB) + suffix)
-        if p.exists():
+        try:
             size += p.stat().st_size
+        except FileNotFoundError:  # WAL may disappear during a checkpoint
+            continue
     return {
         "repo_rows": repo_rows or 0,
         "oldest": (oldest or "")[:10],
@@ -686,13 +773,13 @@ def _sleep_unless_stopped(seconds: float) -> None:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         _check_stop()
-        time.sleep(min(0.5, deadline - time.monotonic()))
+        time.sleep(max(0, min(0.5, deadline - time.monotonic())))
 
 
 RATE_LIMIT_MAX_WAIT_S = 70 * 60  # core resets hourly; anything longer means the reset header is wrong
 
 
-def _note_rate_limit_headers(headers) -> None:
+def _note_rate_limit_headers(headers, *, token: str | None = None) -> None:
     """Record the core bucket from a real response. These headers are authoritative;
     the /rate_limit endpoint has been seen reporting 5000/5000 for a token whose
     requests were simultaneously returning remaining=0."""
@@ -702,13 +789,23 @@ def _note_rate_limit_headers(headers) -> None:
         limit, remaining = headers.get("X-RateLimit-Limit"), headers.get("X-RateLimit-Remaining")
         if limit is None or remaining is None:
             return
-        STATS.rate_limit = {
-            "limit": int(limit), "remaining": int(remaining),
-            "reset": int(headers.get("X-RateLimit-Reset", "0") or 0),
-            "used": int(headers.get("X-RateLimit-Used", "0") or 0),
-        }
-        STATS.rate_limit_checked_at = time.monotonic()
-        STATS.rate_limit_source = "headers"
+        limit, remaining = int(limit), int(remaining)
+        reset = int(headers.get("X-RateLimit-Reset", "0") or 0)
+        used = int(headers.get("X-RateLimit-Used", limit - remaining))
+        if not 0 <= remaining <= limit or limit <= 0 or used < 0:
+            return
+        if reset and not time.time() < reset <= time.time() + RATE_LIMIT_MAX_WAIT_S:
+            return
+        with STATS._lock:
+            if token != AUTH.token:
+                return  # stale in-flight response from a previous login
+            prev = STATS.rate_limit
+            # A slower worker can finish after a newer response in the same window.
+            if prev and (reset < prev["reset"] or
+                         (reset == prev["reset"] and remaining > prev["remaining"])):
+                return
+            STATS.rate_limit = dict(limit=limit, remaining=remaining, reset=reset, used=used)
+            STATS.rate_limit_checked_at = time.monotonic()
     except (TypeError, ValueError):
         pass
 
@@ -722,8 +819,7 @@ def fmt_reset(reset_epoch: float) -> str:
 
 def rate_limit_view(s: dict) -> dict | None:
     """The core budget as every surface shows it, derived only from the last real
-    response's headers. Once that window's reset has passed the budget is full again
-    and there is nothing to count down. None until the first request of the session."""
+    response's headers. Expired samples are unknown until GitHub replies again."""
     rl = s.get("rate_limit")
     if not rl or not rl.get("limit"):
         return None
@@ -731,9 +827,7 @@ def rate_limit_view(s: dict) -> dict | None:
     checked = s.get("rate_limit_checked_at")
     view["age_s"] = (time.monotonic() - checked) if checked else None
     if rl.get("reset") and time.time() >= rl["reset"]:
-        view.update(remaining=rl["limit"], used=0, reset=None, restored=True)
-    else:
-        view["restored"] = False
+        return None
     return view
 
 
@@ -743,7 +837,8 @@ def _wait_for_rate_limit_reset(reset_epoch: float, url: str) -> None:
     reset_in = reset_epoch - time.time()
     if reset_in > RATE_LIMIT_MAX_WAIT_S:
         raise RateLimitError(f"API rate limit exhausted and the reset is {int(reset_in // 60)} min away")
-    STATS.rate_limit_wait_until = reset_epoch + 2
+    with STATS._lock:
+        STATS.rate_limit_wait_until = max(STATS.rate_limit_wait_until or 0, reset_epoch + 2)
     log.warning("API budget spent — waiting for the reset at %s, then continuing (%s)",
                 fmt_reset(reset_epoch), url.split("?")[0])
     try:
@@ -752,7 +847,9 @@ def _wait_for_rate_limit_reset(reset_epoch: float, url: str) -> None:
                 raise RateLimitError("API rate limit exhausted; stopped while waiting for the reset")
             time.sleep(1)
     finally:
-        STATS.rate_limit_wait_until = None
+        with STATS._lock:
+            if (STATS.rate_limit_wait_until or 0) <= reset_epoch + 2:
+                STATS.rate_limit_wait_until = None
 
 
 @dataclass
@@ -761,13 +858,20 @@ class AuthState:
     source: str = "none"  # "env", "saved login", "gh CLI" or "none"
     login: str = ""
 
+    def set_login(self, token: str | None, source: str, login: str = "") -> None:
+        with STATS._lock:
+            if self.token != token:
+                STATS.rate_limit = STATS.rate_limit_checked_at = None
+            self.token, self.source, self.login = token, source, login
+
 
 AUTH = AuthState()
 
 
 def _read_auth_file() -> dict:
     try:
-        return json.loads(AUTH_FILE.read_text(encoding="utf-8")) if AUTH_FILE.exists() else {}
+        data = json.loads(AUTH_FILE.read_text(encoding="utf-8")) if AUTH_FILE.exists() else {}
+        return data if isinstance(data, dict) else {}
     except Exception:
         log.debug("Could not read %s", AUTH_FILE, exc_info=True)
         return {}
@@ -775,12 +879,8 @@ def _read_auth_file() -> dict:
 
 def save_token(token: str, login: str = "") -> None:
     """Persist a token from the in-app sign-in, readable only by the current user."""
-    AUTH_FILE.write_text(json.dumps({"token": token, "login": login}, indent=2), encoding="utf-8")
-    try:
-        os.chmod(AUTH_FILE, 0o600)  # no-op on Windows, where %LOCALAPPDATA% is already per-user
-    except OSError:
-        log.debug("chmod on %s failed", AUTH_FILE, exc_info=True)
-    AUTH.token, AUTH.source, AUTH.login = token, "saved login", login
+    write_private_json(AUTH_FILE, {"token": token, "login": login})
+    AUTH.set_login(token, "saved login", login)
 
 
 def clear_saved_token() -> bool:
@@ -788,7 +888,7 @@ def clear_saved_token() -> bool:
     if existed:
         AUTH_FILE.unlink()
     if AUTH.source == "saved login":
-        AUTH.token, AUTH.source, AUTH.login = None, "none", ""
+        AUTH.set_login(None, "none")
     return existed
 
 
@@ -838,13 +938,13 @@ def resolve_token() -> AuthState:
     Sets and returns AUTH; AUTH.token is None if nothing was found."""
     env = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if env:
-        AUTH.token, AUTH.source, AUTH.login = env.strip(), "env", ""
+        AUTH.set_login(env.strip(), "env")
     elif auth_mode() == "gh" and (cli := gh_cli_token()):
-        AUTH.token, AUTH.source, AUTH.login = cli, "gh CLI", ""
+        AUTH.set_login(cli, "gh CLI")
     elif (saved := _read_auth_file()).get("token"):
-        AUTH.token, AUTH.source, AUTH.login = saved["token"], "saved login", saved.get("login", "")
+        AUTH.set_login(saved["token"], "saved login", saved.get("login", ""))
     else:
-        AUTH.token, AUTH.source, AUTH.login = None, "none", ""
+        AUTH.set_login(None, "none")
     log.info("Auth source: %s", AUTH.source)
     return AUTH
 
@@ -861,90 +961,142 @@ def auth_status_text() -> str:
     return "Not signed in — the app will ask on the next sync, or use Sign in… below."
 
 
-def _api_request(url: str, params: dict | None = None, *, retries: int = 4, count: bool = True,
+def check_api_origin(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme, parsed.netloc) != ("https", "api.github.com"):
+        raise GitHubAPIError("Unexpected destination in GitHub API response")
+
+
+class GitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # the request loop validates, counts and follows each hop
+
+
+_api_client = urllib.request.build_opener(GitHubRedirectHandler)
+
+
+def _api_request(url: str, params: dict | None = None, *, retries: int = 4,
                  token: str | None = None, wait_for_reset: bool = True,
                  etag: str | None = None) -> tuple[object, object]:
     """GET one URL. Returns (parsed JSON, response headers).
 
     Retries with backoff on network errors and on secondary rate limits (Retry-After);
-    waits out a primary rate limit only if it resets within a couple of minutes.
+    waits for a valid hourly reset, unless the caller requests a quick probe.
     Raises AuthError on 401 and GitHubAPIError for anything else that fails.
     """
+    check_api_origin(url)
     if params:
         url = f"{url}{'&' if '?' in url else '?'}{urllib.parse.urlencode(params)}"
     token = token if token is not None else AUTH.token
     headers = {
         "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
+        "X-GitHub-Api-Version": "2026-03-10",
         "User-Agent": USER_AGENT,
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
     if etag:
-        headers["If-None-Match"] = etag  # a 304 costs nothing and still carries the rate-limit headers
-    attempt = 0
+        headers["If-None-Match"] = etag  # A 304 still carries rate-limit headers.
+    attempt = redirects = 0
+    is_detail = urllib.parse.urlsplit(url).path.endswith("/jobs")
     while True:
         _check_stop()
+        pause = max(STATS.retry_at, STATS.rate_limit_wait_until or 0) - time.time()
+        if pause > 0:
+            if not wait_for_reset:
+                raise RateLimitError("Waiting for GitHub's cooldown")
+            _sleep_unless_stopped(pause)
+        if is_detail:
+            _reserve_detail_request()
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
+            with STATS._lock:
+                STATS.api_calls += 1
+            with _api_client.open(req, timeout=30) as resp:
+                _note_rate_limit_headers(resp.headers, token=token)
                 body = resp.read().decode("utf-8")
-                if count:
-                    STATS.api_calls += 1
-                _note_rate_limit_headers(resp.headers)
-                return (json.loads(body) if body.strip() else None), resp.headers
+                if not body.strip():
+                    raise GitHubAPIError("GitHub returned an empty response")
+                data = json.loads(body)
+                if data is None:
+                    raise GitHubAPIError("GitHub returned a null response")
+                return data, resp.headers
         except urllib.error.HTTPError as exc:
             status = exc.code
-            _note_rate_limit_headers(exc.headers)
-            if status == 304:
-                return None, exc.headers  # Not Modified: free, and the headers are current
-            body = exc.read().decode("utf-8", "replace")
+            _note_rate_limit_headers(exc.headers, token=token)
+            with exc:
+                body = exc.read(4096).decode("utf-8", "replace")
+            if status == 304 and etag:
+                with STATS._lock:
+                    STATS.api_unchanged += 1
+                return None, exc.headers
+            if status in (301, 302, 303, 307, 308) and exc.headers.get("Location") and redirects < 5:
+                url = urllib.parse.urljoin(url, exc.headers["Location"])
+                check_api_origin(url)
+                redirects += 1
+                continue
             try:
                 message = json.loads(body).get("message", body)
-            except Exception:
+            except (ValueError, AttributeError):
                 message = body
-            message = (message or f"HTTP {status}").strip()
+            message = " ".join(str(message or f"HTTP {status}").split())[:500]
             if status == 401:
-                STATS.api_errors += 1
-                STATS.last_error = f"401 {message}"
+                STATS.api_error(f"401 {message}")
                 raise AuthError(f"GitHub rejected the token (401): {message}", status) from None
             retry_after = exc.headers.get("Retry-After")
             remaining = exc.headers.get("X-RateLimit-Remaining")
-            rate_limited = status in (403, 429) and (
+            rate_limited = status == 429 or status == 403 and (
                 retry_after is not None or remaining == "0" or "rate limit" in message.lower()
             )
             if rate_limited and remaining == "0" and not retry_after:
                 # Primary limit: the hour's budget is spent. Wait for the reset and carry on —
                 # a first sync of a big repo needs more than 5,000 requests, so this is normal.
+                try:
+                    reset = int(exc.headers.get("X-RateLimit-Reset", "0"))
+                except (TypeError, ValueError):
+                    reset = 0
+                if not 0 < reset - time.time() <= RATE_LIMIT_MAX_WAIT_S:
+                    raise RateLimitError("API budget spent without a valid reset time", status) from None
                 if not wait_for_reset:
-                    raise RateLimitError(f"API budget spent — resets {fmt_reset(int(exc.headers.get('X-RateLimit-Reset', '0') or 0))}") from None
-                STATS.rate_limit_retries += 1
-                _wait_for_rate_limit_reset(int(exc.headers.get("X-RateLimit-Reset", "0") or 0), url)
+                    raise RateLimitError(f"API budget spent — resets {fmt_reset(reset)}", status) from None
+                with STATS._lock:
+                    STATS.api_retries += 1
+                    STATS.rate_limit_retries += 1
+                _wait_for_rate_limit_reset(reset, url)
                 continue  # doesn't count as an attempt
-            if rate_limited and attempt < retries:
-                delay = min(int(float(retry_after)), 120) if retry_after else 2 ** attempt
-                STATS.rate_limit_retries += 1
-                log.warning("Rate limited (%d), retrying in %ds (attempt %d/%d): %s",
+            if (rate_limited or status in (500, 502, 503, 504)) and attempt < retries:
+                try:
+                    delay = max(1, int(retry_after))
+                except (ValueError, TypeError):
+                    delay = (60 if rate_limited else 1) * 2 ** attempt
+                if delay > RATE_LIMIT_MAX_WAIT_S:
+                    raise RateLimitError("GitHub requested an extended cooldown", status) from None
+                with STATS._lock:
+                    STATS.api_retries += 1
+                    if rate_limited:
+                        STATS.rate_limit_retries += 1
+                        STATS.retry_at = max(STATS.retry_at, time.time() + delay)
+                log.warning("HTTP %d, retrying in %ds (attempt %d/%d): %s",
                             status, delay, attempt + 1, retries, url.split("?")[0])
                 _sleep_unless_stopped(delay)
                 attempt += 1
                 continue
-            STATS.api_errors += 1
-            STATS.last_error = f"{status} {message}"[-200:]
+            STATS.api_error(f"{status} {message}")
             log.error("API call failed (HTTP %d): %s\n%s", status, url, message)
-            raise GitHubAPIError(f"HTTP {status}: {message}", status) from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            error_type = RateLimitError if rate_limited else GitHubAPIError
+            raise error_type(f"HTTP {status}: {message}", status) from None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             if attempt < retries:
                 delay = 2 ** attempt
+                with STATS._lock:
+                    STATS.api_retries += 1
                 log.warning("Network error, retrying in %ds: %s", delay, exc)
                 _sleep_unless_stopped(delay)
                 attempt += 1
                 continue
-            STATS.api_errors += 1
-            STATS.last_error = f"network: {exc}"[-200:]
+            STATS.api_error(f"network: {exc}")
             log.error("API call failed (network): %s\n%s", url, exc)
             raise GitHubAPIError(f"Network error: {exc}") from None
-    raise GitHubAPIError("unreachable")  # keeps type checkers happy
 
 
 def _next_link(headers) -> str | None:
@@ -962,33 +1114,60 @@ def api_get(path: str, params: dict | None = None, **kw) -> object:
     return _api_request(f"{GITHUB_API}/{path.lstrip('/')}", params, **kw)[0]
 
 
+@dataclass
+class RunListing:
+    """A complete single-page incremental result. Never cache a partial history."""
+    since: str
+    etag: str | None = None
+    runs: list[dict] = field(default_factory=list)
+    unchanged: bool = False
+
+
 def api_get_all(path: str, params: dict | None = None, *, list_key: str | None = None,
-                max_items: int | None = None, on_page=None) -> list:
+                max_items: int | None = None, on_page=None, listing: RunListing | None = None) -> list:
     """Follow `Link: rel=next` pagination. `list_key` unwraps envelope responses
     like {"workflow_runs": [...]}; `max_items` stops early. `on_page(fetched, total)`
     is called after each page with the envelope's `total_count` (None if absent)."""
     url: str | None = f"{GITHUB_API}/{path.lstrip('/')}"
     params = {**(params or {}), "per_page": 100}
     items: list = []
+    visited: set[str] = set()
     while url:
-        data, headers = _api_request(url, params)
+        if url in visited:
+            raise GitHubAPIError("GitHub repeated a page while listing results")
+        visited.add(url)
+        etag = listing.etag if listing and len(visited) == 1 else None
+        data, headers = _api_request(url, params, etag=etag)
+        if listing is not None:
+            if etag and data is None:
+                listing.unchanged = True
+                return []
+            listing.etag = headers.get("ETag") if len(visited) == 1 and not _next_link(headers) else None
         params = None  # the next link already carries the query string
-        page = data.get(list_key, []) if list_key else data
+        if list_key and not isinstance(data, dict):
+            raise GitHubAPIError(f"Missing {list_key} in GitHub response")
+        page = data.get(list_key) if list_key else data
+        if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
+            raise GitHubAPIError(f"Invalid GitHub response for {path}")
         items.extend(page)
         if on_page is not None:
             on_page(len(items), data.get("total_count") if list_key else None)
         if max_items is not None and len(items) >= max_items:
             return items[:max_items]
-        if list_key and not page:
-            break
         url = _next_link(headers)
+        if list_key and not url and int(data.get("total_count") or 0) > len(items):
+            raise GitHubAPIError(f"Incomplete {list_key} response. Retry the sync.")
+        if not page:
+            break
     return items
 
 
 def verify_token(token: str) -> str:
     """Return the login for `token`, raising AuthError if GitHub rejects it."""
-    user = _api_request(f"{GITHUB_API}/user", token=token, retries=1, count=False)[0]
-    return str((user or {}).get("login", ""))
+    user = _api_request(f"{GITHUB_API}/user", token=token, retries=1)[0]
+    if not isinstance(user, dict) or not user.get("login"):
+        raise GitHubAPIError("GitHub did not return a user login")
+    return str(user["login"])
 
 
 # -- OAuth device flow (https://docs.github.com/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow)
@@ -1018,20 +1197,17 @@ def device_flow_poll(device_code: str) -> dict:
     })
 
 
-# -- Free budget probe: a conditional GET whose 304 doesn't count but reports the live headers
+# -- Conditional budget probe
 
 PROBE_ETAG_KEY = "budget_probe_etag"
 
 
 def probe_api_budget() -> None:
-    """Refresh STATS.rate_limit accurately without spending budget. GET /user with the
-    ETag from last time returns 304 — free — and every response, 304 included, carries
-    the authoritative X-RateLimit headers. (The /rate_limit endpoint has been seen
-    reporting a full bucket while these headers said otherwise, so it isn't used.)
-    Only the very first probe ever costs one request, to learn the ETag."""
+    """Refresh from authenticated /user response headers. An unchanged ETag
+    normally yields a 304 without spending primary quota."""
     etag = settings_get(GLOBAL_SCOPE, PROBE_ETAG_KEY)
     try:
-        _, headers = _api_request(f"{GITHUB_API}/user", retries=0, count=False, wait_for_reset=False, etag=etag)
+        _, headers = _api_request(f"{GITHUB_API}/user", retries=0, wait_for_reset=False, etag=etag)
     except GitHubAPIError as exc:
         log.debug("Budget probe: %s", exc)  # a 403 still carried fresh headers
         return
@@ -1041,6 +1217,10 @@ def probe_api_budget() -> None:
 
 
 # -- Endpoints used by the app
+
+def cached_repos() -> list[str]:
+    return [row[0] for row in _cache_conn().execute("SELECT DISTINCT repo FROM run_jobs ORDER BY repo")]
+
 
 def fetch_user_repos() -> list[dict]:
     """List all repos the user can access — personal, collaborator, and org member."""
@@ -1084,7 +1264,7 @@ def fetch_repo_created_at(repo: str) -> datetime | None:
     """Repo creation date — the floor for backfill. None if unavailable."""
     try:
         return parse_dt(api_get(f"repos/{repo}", retries=1)["created_at"])
-    except AuthError:
+    except (AuthError, RateLimitError, SyncStopped):
         raise
     except Exception:
         log.debug("Could not fetch repo createdAt", exc_info=True)
@@ -1298,12 +1478,7 @@ def date_ticks(times: list[datetime], max_ticks: int = 8) -> tuple[list[float], 
 
 
 def note_x_positions(runs: list[RunData], notes: list[Note]) -> list[tuple[float, Note]]:
-    """Map note timestamps onto the chart's run-index x axis.
-
-    Charts plot one point per run (x = 0..n-1), not wall-clock time, so a note
-    lands between the runs that bracket it, proportionally to elapsed time.
-    Notes outside the plotted range are skipped. `runs` must be sorted by time.
-    """
+    """Map in-range notes to the same elapsed-day axis as the plotted runs."""
     times = [r.created_at for r in runs]
     out: list[tuple[float, Note]] = []
     for n in notes:
@@ -1317,24 +1492,19 @@ def note_x_positions(runs: list[RunData], notes: list[Note]) -> list[tuple[float
 NOTE_MARKER = "ⓘ"
 
 
-def attach_note_markers(text: RichText, notes: list[Note], color: str) -> RichText:
-    """Make each ⓘ that plotext drew clickable, carrying its note id as Rich meta.
-
-    plotext renders to plain ANSI, so we find the markers afterwards. They were
-    drawn left→right in the same order as `notes` (sorted by x).
-    """
+def attach_note_markers(text: RichText, geom: ChartGeometry | None, positioned: list[tuple[float, Note]],
+                        span: float, color: str) -> RichText:
+    """Stack notes sharing a terminal column so a collision can't shift later click targets."""
+    if not geom or not positioned:
+        return text
     lines = text.split("\n")
-    found: list[tuple[int, int]] = []
-    for row, line in enumerate(lines):
-        plain = line.plain
-        start = 0
-        while (col := plain.find(NOTE_MARKER, start)) >= 0:
-            found.append((col, row))
-            start = col + 1
-    found.sort()
-    if len(found) != len(notes):
-        log.debug("Note marker mismatch: %d drawn vs %d notes", len(found), len(notes))
-    for (col, row), note in zip(found, notes):
+    next_row: dict[int, int] = {}
+    for x, note in positioned:
+        col = geom.left + round(x / span * (geom.right - geom.left))
+        row = next_row.get(col, geom.top + 1)
+        if row >= geom.bottom:
+            continue  # Additional notes remain accessible in the notes manager.
+        next_row[col] = row + 1
         marker = RichText(NOTE_MARKER, style=RichStyle(color=note.color or color, bold=True, meta={"note": note.id}))
         line = lines[row]
         lines[row] = line[:col] + marker + line[col + 1:]
@@ -1522,13 +1692,17 @@ def workflow_name_for(repo: str, workflow_id: int | None, fallback: str) -> str:
         try:
             for wf in api_get_all(f"repos/{repo}/actions/workflows", list_key="workflows"):
                 names[int(wf["id"])] = wf.get("name") or fallback
-        except Exception:
+        except (AuthError, RateLimitError, SyncStopped):
+            raise
+        except GitHubAPIError:
             log.debug("Could not list workflows for %s", repo, exc_info=True)
     if workflow_id not in names:
         try:
             data, _ = _api_request(f"{GITHUB_API}/repos/{repo}/actions/workflows/{workflow_id}", None)
             names[workflow_id] = data.get("name") or fallback
-        except Exception:
+        except (AuthError, RateLimitError, SyncStopped):
+            raise
+        except GitHubAPIError:
             log.debug("Could not look up workflow %s for %s", workflow_id, repo, exc_info=True)
             names[workflow_id] = fallback
     return names[workflow_id]
@@ -1542,21 +1716,31 @@ def fetch_run_list(
 ) -> list[dict]:
     """One listing of successful runs (all workflows), newest-first.
 
-    Date bounds are inclusive at day granularity. Capped at RUN_LIST_LIMIT — the
+    Date or UTC timestamp bounds are inclusive. Capped at RUN_LIST_LIMIT — the
     API stops serving pages past 1000 results — so use `fetch_run_list_complete`
     when the window might exceed that. Rows are normalised to the field names the
     cache has always stored (`databaseId`, `workflowName`, ...).
     """
     params: dict[str, str] = {"status": "success"}
     if since_date and until_date:
-        params["created"] = f"{since_date[:10]}..{until_date[:10]}"
+        params["created"] = f"{since_date}..{until_date}"
     elif since_date:
-        params["created"] = f">={since_date[:10]}"
+        params["created"] = f">={since_date}"
     elif until_date:
-        params["created"] = f"<={until_date[:10]}"
+        params["created"] = f"<={until_date}"
+    listing = None
+    if since_date and not until_date and on_page is not None:
+        listing = RunListing(since_date)
+        saved = settings_get(repo, "recent_listing")
+        if isinstance(saved, dict) and saved.get("since") == since_date and isinstance(saved.get("runs"), list):
+            listing.etag = saved.get("etag")
+            listing.runs = saved["runs"]
     raw = api_get_all(f"repos/{repo}/actions/runs", params, list_key="workflow_runs", max_items=RUN_LIST_LIMIT,
-                      on_page=on_page)
-    return [
+                      on_page=on_page, listing=listing)
+    if listing and listing.unchanged:
+        on_page(len(listing.runs), len(listing.runs))
+        return listing.runs
+    runs = [
         {
             "databaseId": r["id"],
             "displayTitle": r.get("display_title") or r.get("name") or "",
@@ -1568,6 +1752,9 @@ def fetch_run_list(
         }
         for r in raw
     ]
+    if listing and listing.etag:
+        settings_set(repo, "recent_listing", {"since": listing.since, "etag": listing.etag, "runs": runs})
+    return runs
 
 
 def fetch_run_list_complete(
@@ -1579,8 +1766,8 @@ def fetch_run_list_complete(
     """Fetch every run in a window, walking backwards when the 1000 cap is hit.
 
     The API stops serving pages past 1000 results. If a batch comes back full, we
-    move the upper bound down to the oldest day in that batch and go again (bounds
-    are inclusive, so we overlap that day and dedupe by id).
+    overlap the oldest second to catch ties. Refuse to certify an incomplete
+    window if even a single second saturates the cap.
 
     With `report_progress`, STATS.done/total track runs listed vs the window's
     `total_count` (known from the very first page), which is what makes the
@@ -1588,7 +1775,9 @@ def fetch_run_list_complete(
     """
     seen: set[int] = set()
     out: list[dict] = []
-    until = until_date
+    # Callers supply inclusive calendar windows. Only the internal cursor uses seconds.
+    since_date = since_date[:10] if since_date else None
+    until = until_date[:10] if until_date else None
     window_total: list[int | None] = [None]
 
     def on_page(fetched_in_batch: int, total_count) -> None:
@@ -1599,18 +1788,18 @@ def fetch_run_list_complete(
 
     while True:
         batch = fetch_run_list(repo, since_date, until, on_page=on_page if report_progress else None)
-        fresh = [r for r in batch if r["databaseId"] not in seen]
-        out.extend(fresh)
-        seen.update(r["databaseId"] for r in fresh)
+        for run in batch:
+            if run["databaseId"] not in seen:
+                out.append(run)
+                seen.add(run["databaseId"])
         if len(batch) < RUN_LIST_LIMIT:
             break
-        oldest_day = min(r["createdAt"] for r in batch)[:10]
-        if until and oldest_day == until[:10]:
-            log.warning("More than %d successful runs on %s — some runs on that day may be missing",
-                        RUN_LIST_LIMIT, oldest_day)
-            break
-        log.info("Run list hit the %d cap — continuing from %s backwards", RUN_LIST_LIMIT, oldest_day)
-        until = oldest_day
+        oldest = min(parse_dt(r["createdAt"]) for r in batch)
+        boundary = oldest.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if until and len(until) > 10 and oldest >= parse_dt(until):
+            raise GitHubAPIError(f"Run list exceeds GitHub's limit at {boundary}. History incomplete.")
+        log.info("Run list hit the %d cap — continuing from %s backwards", RUN_LIST_LIMIT, boundary)
+        until = boundary
     return out
 
 
@@ -1631,6 +1820,8 @@ def build_run_data(raw_run: dict, raw_jobs: list[dict]) -> RunData:
 
         started = parse_dt(j["started_at"])
         completed = parse_dt(j["completed_at"])
+        if completed < started:
+            continue
         dur = (completed - started).total_seconds()
 
         steps = []
@@ -1660,27 +1851,13 @@ def build_run_data(raw_run: dict, raw_jobs: list[dict]) -> RunData:
     )
 
 
-def _fetch_and_build(repo: str, raw_run: dict, retries: int = 2) -> RunData:
+def _fetch_and_build(repo: str, raw_run: dict) -> RunData:
     run_id = raw_run["databaseId"]
-    cached = cache_get_jobs(run_id)
-    if cached:
-        log.log(5, "Cache hit for run %s", run_id)  # TRACE level — below DEBUG
-        _, raw_jobs = cached
-        return build_run_data(raw_run, raw_jobs)
-
-    for attempt in range(retries + 1):
-        try:
-            raw_jobs = fetch_run_jobs(repo, run_id)
-            cache_put_jobs(repo, run_id, raw_run, raw_jobs)
-            return build_run_data(raw_run, raw_jobs)
-        except (AuthError, RateLimitError, SyncStopped):
-            raise
-        except GitHubAPIError:
-            if attempt == retries:
-                raise
-            _sleep_unless_stopped(1 * (attempt + 1))
-            log.warning("Retrying fetch for run %s (attempt %d)", run_id, attempt + 2)
-    raise RuntimeError("unreachable")
+    # Callers have already removed all successfully decoded cache entries.
+    raw_jobs = fetch_run_jobs(repo, run_id)
+    run = build_run_data(raw_run, raw_jobs)
+    cache_put_jobs(repo, run_id, raw_run, raw_jobs)
+    return run
 
 
 BUDGET_WINDOW_KEY = "api_budget_window"  # global setting: {"reset": epoch, "allowance": n, "spent": n}
@@ -1700,8 +1877,16 @@ def _set_details_budget(force: bool) -> None:
         STATS.detail_budget, STATS.detail_budget_left = None, 0
         return
     reset = int(view.get("reset") or 0)
+    conn = _cache_conn()
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _load_allowance(view, reset)
+
+
+def _load_allowance(view: dict, reset: int) -> None:
     stored = settings_get(GLOBAL_SCOPE, BUDGET_WINDOW_KEY) or {}
     if reset and stored.get("reset") and abs(int(stored["reset"]) - reset) <= 5:
+        reset = int(stored["reset"])
         allowance, spent = int(stored.get("allowance", 0)), int(stored.get("spent", 0))
         log.info("Continuing this hour's job-timing allowance: %d of %d already used", spent, allowance)
     else:
@@ -1713,22 +1898,37 @@ def _set_details_budget(force: bool) -> None:
     STATS.resume_at = reset or None
 
 
-def _record_budget_spent(n: int) -> None:
-    if n <= 0:
+class DetailDeferred(Exception):
+    """The remaining pages of this run must wait for the next allowance."""
+
+
+def _reserve_detail_request() -> None:
+    """Charge each page and retry just before dispatch, never the entire queue."""
+    if STATS.detail_budget is None:
         return
-    stored = settings_get(GLOBAL_SCOPE, BUDGET_WINDOW_KEY) or {}
-    stored["spent"] = int(stored.get("spent", 0)) + n
-    settings_set(GLOBAL_SCOPE, BUDGET_WINDOW_KEY, stored)
+    if STATS.detail_budget_left <= 0:
+        raise DetailDeferred()
+    conn = _cache_conn()
+    with conn:
+        # Serialize read-modify-write across worker threads and other instances.
+        conn.execute("BEGIN IMMEDIATE")
+        stored = settings_get(GLOBAL_SCOPE, BUDGET_WINDOW_KEY) or {}
+        remaining = int(stored.get("allowance", 0)) - int(stored.get("spent", 0))
+        if remaining <= 0 or STATS.detail_budget_left <= 0 or stored.get("reset") != (STATS.resume_at or 0):
+            STATS.detail_budget_left = 0
+            raise DetailDeferred()
+        stored["spent"] = int(stored.get("spent", 0)) + 1
+        conn.execute("UPDATE settings SET value = ? WHERE scope = ? AND key = ?",
+                     (json.dumps(stored), GLOBAL_SCOPE, BUDGET_WINDOW_KEY))
+        STATS.detail_budget_left = max(0, min(remaining, STATS.detail_budget_left) - 1)
 
 
 def _take_within_budget(raw_runs: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Split newest-first runs into (fetch now, defer). One request per run."""
+    """Each run needs at least one request. Avoid queueing work that cannot start."""
     if STATS.detail_budget is None:
         return raw_runs, []
     n = max(0, STATS.detail_budget_left)
     take, defer = raw_runs[:n], raw_runs[n:]
-    STATS.detail_budget_left -= len(take)
-    _record_budget_spent(len(take))
     if defer:
         STATS.deferred_runs += len(defer)
         log.info("Deferring %d runs to stay within the API budget (%d deferred so far)", len(defer), STATS.deferred_runs)
@@ -1743,29 +1943,49 @@ def _fetch_jobs_for_runs(repo: str, raw_runs: list[dict]) -> list[RunData]:
     errors = 0
     STATS.set_progress(0, total)
 
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {pool.submit(_fetch_and_build, repo, raw): raw for raw in raw_runs}
-        for future in as_completed(futures):
-            if STATS.stop_requested:
-                # Quitting: drop everything queued; the few in-flight requests finish on
-                # their own within a second or two, then the pool can close.
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise SyncStopped()
-            done += 1
-            raw = futures[future]
-            try:
-                runs.append(future.result())
-            except (AuthError, RateLimitError, SyncStopped):
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
-            except Exception:
-                errors += 1
-                log.exception("Failed to fetch/build run %s", raw.get("databaseId"))
-            STATS.set_progress(done, total)
+    queue = deque(raw_runs)
+    cancel = threading.Event()
+    lock = threading.Lock()
 
+    def consume() -> None:
+        nonlocal done, errors
+        try:
+            while not cancel.is_set():
+                _check_stop()
+                try:
+                    raw = queue.popleft()
+                except IndexError:
+                    return
+                try:
+                    run = _fetch_and_build(repo, raw)
+                except DetailDeferred:
+                    with lock:
+                        STATS.deferred_runs += 1
+                except (AuthError, RateLimitError, SyncStopped):
+                    cancel.set()
+                    raise
+                except Exception:
+                    with lock:
+                        errors += 1
+                    log.exception("Failed to fetch/build run %s", raw.get("databaseId"))
+                else:
+                    with lock:
+                        runs.append(run)
+                        STATS.new_runs += 1
+                with lock:
+                    done += 1
+                    STATS.set_progress(done, total)
+        finally:
+            close_cache()
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        workers = [pool.submit(consume) for _ in range(min(total, MAX_WORKERS))]
+        for future in as_completed(workers):
+            future.result()
+
+    STATS.failed_runs += errors
     if errors:
         log.warning("Completed with %d errors out of %d runs", errors, total)
-    STATS.new_runs += len(runs)
     elapsed = time.monotonic() - (STATS.phase_started_at or time.monotonic())
     if total >= 50 and elapsed > 5:
         try:  # remembered so the next first sync can estimate its duration up front
@@ -1787,7 +2007,7 @@ def repair_rest_workflow_names(repo: str) -> int:
     conn = _cache_conn()
     rows = conn.execute(
         "SELECT run_id, raw_run FROM run_jobs WHERE repo = ? AND fetched_at >= ? "
-        "AND json_extract(raw_run, '$.workflowId') IS NULL",
+        "AND json_valid(raw_run) AND json_type(raw_run, '$.workflowId') IS NULL",
         (repo, REST_NAME_BUG_SINCE),
     ).fetchall()
     if not rows:
@@ -1802,8 +2022,10 @@ def repair_rest_workflow_names(repo: str) -> int:
         window_start = window_end - timedelta(days=BACKFILL_WINDOW_DAYS)
         try:
             listed = fetch_run_list_complete(repo, since_date=window_start.isoformat(), until_date=window_end.isoformat())
-        except subprocess.CalledProcessError:
-            log.warning("Workflow-name re-list failed; will retry next launch")
+        except (AuthError, RateLimitError, SyncStopped):
+            raise
+        except GitHubAPIError:
+            log.warning("Workflow-name re-list failed. Retrying next launch.")
             break
         with conn:
             for r in listed:
@@ -1837,7 +2059,7 @@ def repair_missing_workflow_names(repo: str) -> tuple[int, int, int]:
     conn = _cache_conn()
     rows = conn.execute(
         "SELECT run_id, raw_run, raw_jobs FROM run_jobs WHERE repo = ? "
-        "AND COALESCE(json_extract(raw_run, '$.workflowName'), '') = ''",
+        "AND json_valid(raw_run) AND json_valid(raw_jobs) AND COALESCE(json_extract(raw_run, '$.workflowName'), '') = ''",
         (repo,),
     ).fetchall()
     if not rows:
@@ -1855,8 +2077,10 @@ def repair_missing_workflow_names(repo: str) -> tuple[int, int, int]:
         window_start = window_end - timedelta(days=BACKFILL_WINDOW_DAYS)
         try:
             listed = fetch_run_list_complete(repo, since_date=window_start.isoformat(), until_date=window_end.isoformat())
-        except subprocess.CalledProcessError:
-            log.warning("Workflow-name repair: API window failed; will retry next launch")
+        except (AuthError, RateLimitError, SyncStopped):
+            raise
+        except GitHubAPIError:
+            log.warning("Workflow-name repair failed. Retrying next launch.")
             break
         hits = {r["databaseId"]: r.get("workflowName") or "" for r in listed if r["databaseId"] in blanks}
         names_from_api.update({k: v for k, v in hits.items() if v})
@@ -1875,7 +2099,7 @@ def repair_missing_workflow_names(repo: str) -> tuple[int, int, int]:
         signature: dict[str, dict[str, int]] = {}
         for rr, rj in conn.execute(
             "SELECT raw_run, raw_jobs FROM run_jobs WHERE repo = ? "
-            "AND COALESCE(json_extract(raw_run, '$.workflowName'), '') != ''", (repo,)
+            "AND json_valid(raw_run) AND json_valid(raw_jobs) AND COALESCE(json_extract(raw_run, '$.workflowName'), '') != ''", (repo,)
         ).fetchall():
             wf = json.loads(rr)["workflowName"]
             for job in {j["name"] for j in json.loads(rj)}:
@@ -1905,7 +2129,7 @@ def repair_missing_workflow_names(repo: str) -> tuple[int, int, int]:
     return len(rows), fixed_api, fixed_inferred
 
 
-def fetch_incremental(repo: str, force_backfill: bool = False) -> list[RunData]:
+def fetch_incremental(repo: str, force_backfill: bool = False, cached: list[RunData] | None = None) -> list[RunData]:
     """Incrementally fetch runs for `repo`, using cache to avoid re-fetching.
 
     1. Load all cached data (caller shows this immediately)
@@ -1921,48 +2145,57 @@ def fetch_incremental(repo: str, force_backfill: bool = False) -> list[RunData]:
         relabelled = repair_rest_workflow_names(repo)
         blank, from_api, inferred = repair_missing_workflow_names(repo)
         if relabelled or blank:
+            cached = None
             STATS.set_phase("cache", f"Repaired workflow names: {relabelled} relabelled, "
                                      f"{from_api} from API, {inferred} inferred")
+    except (AuthError, RateLimitError, SyncStopped):
+        raise
     except Exception:
         log.exception("Workflow-name repair failed; continuing with cached data as-is")
-    cached_runs = cache_load_all(repo)
-    cached_ids = cache_get_all_ids(repo)
+    cached_runs = cached if cached is not None else cache_load_all(repo)
+    cached_ids = {run.run_id for run in cached_runs}
     log.info("Cache loaded for %s: %d runs (%d in DB)", repo, len(cached_runs), len(cached_ids))
     STATS.first_load = not cached_runs
 
     new_runs: list[RunData] = []
 
-    # Step 2: forward fetch. If a previous sync was interrupted while fetching job
-    # timings, the cache has holes newer than its oldest run; re-list everything so
-    # they get filled (only the missing runs' details are fetched again).
-    newest_date = cached_runs[-1].created_at.isoformat() if cached_runs else None
-    if newest_date and settings_get(repo, "relist_needed", False):
+    # An old cache may predate the persistent job queue. Re-list once in that case.
+    newest_date = cached_runs[-1].created_at.date().isoformat() if cached_runs else None
+    if force_backfill:
+        newest_date = None
+    elif newest_date and settings_get(repo, "relist_needed", False):
         log.info("Previous sync was interrupted mid-fetch — re-listing all runs to fill holes")
         newest_date = None
+    if not cached_runs and not force_backfill and (pending := pending_runs(repo)):
+        newest_date = max(r["createdAt"] for r in pending)[:10]
     if newest_date:
+        # Include workflows that finished today but started before midnight.
+        newest_date = (date.fromisoformat(newest_date) - timedelta(days=1)).isoformat()
         STATS.set_phase("forward", f"Checking for new runs since {newest_date[:10]}...")
     else:
-        STATS.set_phase("forward", "Listing every successful workflow run (first sync)...")
+        STATS.set_phase("forward", "Listing successful workflow runs…")
 
     try:
         forward_raw = fetch_run_list_complete(repo, since_date=newest_date, report_progress=True)
-    except AuthError:
-        raise
-    except GitHubAPIError:
-        log.warning("Forward fetch failed — likely rate limited")
+    except RateLimitError as exc:
+        log.warning("Listing paused: %s", exc)
         STATS.set_phase("rate-limited", "Rate limited — showing cached data")
         STATS.finished_at = time.monotonic()
         return cached_runs
 
     STATS.listed_runs = len(forward_raw)
-    forward_new = [r for r in forward_raw if r["databaseId"] not in cached_ids]
+    queue_runs(repo, [r for r in forward_raw if r["databaseId"] not in cached_ids])
+    # Older builds only recorded a flag on interruption. The queue now covers
+    # failed, deferred and in-flight work, including jobs from older windows.
+    if newest_date is None:
+        settings_set(repo, "relist_needed", False)
+    forward_new = sorted(pending_runs(repo), key=lambda r: r["createdAt"], reverse=True)
     log.info("Forward fetch: %d listed, %d new", len(forward_raw), len(forward_new))
     _set_details_budget(force_backfill)
     forward_new, _deferred = _take_within_budget(forward_new)  # newest-first, so we keep the recent end
 
     if forward_new:
         STATS.set_phase("details", f"Fetching job timings for {len(forward_new):,} runs...")
-        settings_set(repo, "relist_needed", True)  # cleared once this sync completes
         new_runs.extend(_fetch_jobs_for_runs(repo, forward_new))
         cached_ids.update(r.run_id for r in new_runs)
 
@@ -1979,8 +2212,8 @@ def fetch_incremental(repo: str, force_backfill: bool = False) -> list[RunData]:
         (a, b) for a, b in zip(known, known[1:])
         if (b - a) >= timedelta(days=GAP_DAYS) and (a.date().isoformat(), b.date().isoformat()) not in verified
     ]
-    if STATS.deferred_runs:
-        gaps = []  # older history is knowingly incomplete this sync; don't spend budget on it
+    if newest_date is None or STATS.deferred_runs or STATS.failed_runs:
+        gaps = []  # full listing already covered these, or the job queue is incomplete
     if gaps:
         log.info("Checking %d gap(s) of %d+ days in cached history", len(gaps), GAP_DAYS)
     for a, b in gaps:
@@ -1991,21 +2224,32 @@ def fetch_incremental(repo: str, force_backfill: bool = False) -> list[RunData]:
             gap_raw = fetch_run_list_complete(repo, since_date=a.isoformat(), until_date=b.isoformat())
         except AuthError:
             raise
-        except GitHubAPIError:
-            log.warning("Gap check %s failed — likely rate limited; will retry next launch", label)
+        except GitHubAPIError as exc:
+            STATS.set_phase("rate-limited" if isinstance(exc, RateLimitError) else "error",
+                            f"Gap check paused • {exc}")
             break
         gap_new = [r for r in gap_raw if r["databaseId"] not in cached_ids]
         log.info("Gap %s: %d listed, %d new", label, len(gap_raw), len(gap_new))
+        queue_runs(repo, gap_new)
+        gap_new, deferred_gap = _take_within_budget(gap_new)
         if gap_new:
             STATS.set_phase("details", f"Fetching details for {len(gap_new)} runs in gap {label}...")
             gap_runs = _fetch_jobs_for_runs(repo, gap_new)
             new_runs.extend(gap_runs)
             cached_ids.update(r.run_id for r in gap_runs)
+        if deferred_gap or STATS.deferred_runs or STATS.failed_runs:
+            break
         verified.add((a.date().isoformat(), b.date().isoformat()))
         settings_set(repo, "verified_gaps", sorted(list(g) for g in verified))
 
     # Step 3: backfill
     backfill_done = meta_get_backfill_complete(repo) and not force_backfill
+    if newest_date is None and not (STATS.failed_runs or STATS.deferred_runs):
+        # An unbounded, fully paginated listing already traversed all of history.
+        meta_set(repo, backfill_complete=True)
+        backfill_done = True
+    if STATS.failed_runs or STATS.phase in ("error", "rate-limited"):
+        backfill_done = True  # retry incomplete sync before extending history
     oldest_date = cached_runs[0].created_at if cached_runs else None
     if oldest_date is None and new_runs:
         new_runs.sort(key=lambda r: r.created_at)
@@ -2037,22 +2281,25 @@ def fetch_incremental(repo: str, force_backfill: bool = False) -> list[RunData]:
                 )
             except AuthError:
                 raise
-            except GitHubAPIError:
-                log.warning("Backfill stopped — API error (likely rate limited)")
-                STATS.set_phase("rate-limited", "Backfill paused — rate limited, will resume next launch")
+            except GitHubAPIError as exc:
+                STATS.set_phase("rate-limited" if isinstance(exc, RateLimitError) else "error",
+                                f"Backfill paused • {exc}")
                 break
 
             backfill_new = [r for r in backfill_raw if r["databaseId"] not in cached_ids]
             STATS.windows_done += 1
             log.info("Backfill window %s: %d listed, %d new", label, len(backfill_raw), len(backfill_new))
 
+            queue_runs(repo, backfill_new)
             backfill_new, deferred_here = _take_within_budget(backfill_new)
             if backfill_new:
                 STATS.set_phase("details", f"Fetching details for {len(backfill_new)} older runs...")
                 backfill_runs = _fetch_jobs_for_runs(repo, backfill_new)
                 new_runs.extend(backfill_runs)
                 cached_ids.update(r.run_id for r in backfill_runs)
-            if deferred_here:
+            if STATS.failed_runs:
+                break
+            if deferred_here or STATS.deferred_runs:
                 log.info("Older history paused at %s — API budget for this sync is used up", label)
                 break
 
@@ -2071,18 +2318,15 @@ def fetch_incremental(repo: str, force_backfill: bool = False) -> list[RunData]:
             meta_set(repo, backfill_complete=True)
             log.info("Backfill complete for %s — future launches will only forward-fetch", repo)
         STATS.current_window = ""
-    elif backfill_done:
-        log.info("Backfill previously completed for %s — skipping (shift+R to force)", repo)
 
     # Step 4: merge
     total_new = len(new_runs)
     all_runs = cached_runs + new_runs
     all_runs.sort(key=lambda r: r.created_at)
-    if STATS.phase != "rate-limited":
-        settings_set(repo, "relist_needed", False)
-    meta_set(repo)
-
-    if STATS.phase != "rate-limited":
+    if STATS.failed_runs:
+        STATS.set_phase("error", f"{STATS.failed_runs:,} runs failed • Press r to retry")
+    if STATS.phase not in ("rate-limited", "error"):
+        meta_set(repo)
         when = f" — continues at {fmt_reset(STATS.resume_at)}" if STATS.resume_at else " on the next sync"
         if STATS.deferred_runs:
             STATS.set_phase("done", f"+{total_new:,} runs fetched · {STATS.deferred_runs:,} older runs deferred "
@@ -2104,13 +2348,47 @@ def fetch_incremental(repo: str, force_backfill: bool = False) -> list[RunData]:
 # ---------------------------------------------------------------------------
 
 
+def plain(value: str) -> str:
+    """Keep externally supplied labels on one line, without terminal controls."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value)
+
+
+def github_url(repo: str, run_id: int | None = None) -> str:
+    path = urllib.parse.quote(repo, safe="/")
+    suffix = f"/actions/runs/{int(run_id)}" if run_id is not None else "/actions"
+    return f"https://github.com/{path}{suffix}"
+
+
+def supports_progress() -> bool:
+    """OSC 9 can mean a notification elsewhere. Only auto-enable known terminals."""
+    term = os.environ.get("TERM", "")
+    if term == "dumb" or term.startswith(("screen", "tmux")):
+        return False
+    return bool(os.environ.get("WT_SESSION") or term == "xterm-ghostty"
+                or os.environ.get("TERM_PROGRAM", "").lower() in {"ghostty", "wezterm"})
+
+
+def progress_sequence(stats: dict | None) -> str:
+    """ConEmu OSC 9;4. Only fixed state codes and a bounded integer reach the TTY."""
+    state, percent = 0, 0
+    if stats is not None:
+        if stats.get("rate_limit_wait_until"):
+            state = 4
+        elif stats["total"] > 0:
+            state = 1
+            percent = min(100, max(0, stats["done"] * 100 // stats["total"]))
+        else:
+            state = 3
+    return f"\x1b]9;4;{state};{percent}\x1b\\"
+
+
 def fmt_duration(seconds: float) -> str:
     m, s = divmod(int(seconds), 60)
     return f"{m}m {s:02d}s" if m > 0 else f"{s}s"
 
 
 def _about_text() -> str:
-    """'gha-explorer 0.1.6 · Python 3.14.0 · Textual 8.2.8' for the Status tab."""
+    """Show the installed app, interpreter and Textual versions in Status."""
     try:
         from importlib.metadata import version as _v
         textual_v = _v("textual")
@@ -2161,9 +2439,10 @@ def get_step_durations_by_name(runs: list[RunData], job_base_name: str) -> dict[
 
 def stats_summary(values: list[float]) -> dict[str, str]:
     if not values:
-        return {"avg": "-", "median": "-", "min": "-", "max": "-", "stdev": "-", "count": "0"}
+        return {"avg": "-", "p95": "-", "median": "-", "min": "-", "max": "-", "stdev": "-", "count": "0"}
     return {
         "avg": fmt_duration(mean(values)),
+        "p95": fmt_duration(sorted(values)[math.ceil(len(values) * 0.95) - 1]),
         "median": fmt_duration(median(values)),
         "min": fmt_duration(min(values)),
         "max": fmt_duration(max(values)),
@@ -2235,6 +2514,7 @@ class Chart:
         import plotext as plt
 
         self._plt = plt
+        self.width = width
         self._fig = fig = plt.figure
         fig.clear()
         plt.terminal.limit(False, False)  # Textual knows the real size; plotext's tty probe may not
@@ -2252,17 +2532,11 @@ class Chart:
         signal = self._fig.signal(xs, ys, marker=self._plt.marker("braille", self._plt.pixel(color)))
         signal.lines(True)
         if label:
-            self.legend.append((label, color))
+            self.legend.append((plain(label), color))
         self._fig.draw(signal)
-
-    def bar(self, labels: list[str], values: list[float], color: tuple[int, int, int]) -> None:
-        self._fig.draw(self._fig.bar(labels, values, marker=self._plt.marker("full", self._plt.pixel(color))))
 
     def vline(self, x: float, color: tuple[int, int, int]) -> None:
         self._fig.line(x, orientation="vertical", pixel=self._plt.pixel(color))
-
-    def text(self, label: str, x: float, y: float, color: tuple[int, int, int]) -> None:
-        self._fig.draw(self._fig.text(x, y, self._plt.colorize(label, self._plt.pixel(color))))
 
     def xticks(self, positions: list, labels: list[str]) -> None:
         self._fig.ruler("x").ticks(positions, labels)
@@ -2276,9 +2550,8 @@ class Chart:
     def yticks(self, positions: list[float], labels: list[str]) -> None:
         self._fig.ruler("y").ticks(positions, labels)
 
-    def yaxis(self, values: list[float], from_zero: bool) -> float:
-        """Fix the y range for `values` (optionally from 0) with rounded tick labels.
-        Returns the top of the range (where note markers go)."""
+    def yaxis(self, values: list[float], from_zero: bool) -> None:
+        """Fix the y range for `values` (optionally from 0) with rounded tick labels."""
         hi = max(values) if values else 1.0
         lo = 0.0 if from_zero else min(values)
         if from_zero:
@@ -2287,13 +2560,9 @@ class Chart:
             hi = lo + 1
         self.ylim(lo, hi)
         self.yticks(*nice_yticks(lo, hi))
-        return hi
 
     def title(self, label: str) -> None:
         self._fig.title(self._plt.colorize(label, self._frame))
-
-    def ylabel(self, label: str) -> None:
-        self._fig.label(self._plt.colorize(label, self._frame), axis="y")
 
     def build(self) -> str:
         # plotext 6 back-fills axis/ruler backgrounds from its package default (white)
@@ -2301,10 +2570,19 @@ class Chart:
         # on the Textual background.
         out = _ANSI_BACKGROUND.sub("", self._fig.build().string())
         if self.legend:
-            # One compact legend line under the title (row 0), like plotext 5's inline legend
-            entries = "  ".join(f"\x1b[38;2;{r};{g};{b}m━━ {label}\x1b[0m" for label, (r, g, b) in self.legend)
+            # Wrap here so chart_geometry counts the same rows that the user sees.
+            rows = []
+            used = 0
+            for label, (r, g, b) in self.legend:
+                for piece in chop_cells(label, self.width - 8):
+                    size = 3 + cell_len(piece)
+                    if not rows or used + 2 + size > self.width:
+                        rows.append("   ")
+                        used = 3
+                    rows[-1] += f"  \x1b[38;2;{r};{g};{b}m━━ {piece}\x1b[0m"
+                    used += 2 + size
             lines = out.split("\n")
-            lines.insert(1, "     " + entries)
+            lines[1:1] = rows
             out = "\n".join(lines)
         return out
 
@@ -2318,12 +2596,61 @@ def render_plot(plot_func, width: int, height: int, palette: PlotPalette) -> Ric
     with _plot_lock:
         chart = Chart(width, height, palette)
         plot_func(chart)
-        return RichText.from_ansi(chart.build())
+        text = RichText.from_ansi(chart.build())
+    # Restore terminal indices after plotext's RGB-only drawing step. The
+    # terminal knows its actual palette, including a customized background.
+    if palette.ansi_colors:
+        for i, span in enumerate(text.spans):
+            style = span.style
+            if isinstance(style, RichStyle) and style.color and style.color.triplet:
+                name = palette.ansi_colors.get(style.color.triplet.hex)
+                if name:
+                    text.spans[i] = span._replace(style=style + RichStyle(color=name))
+    return text
 
 
 # ---------------------------------------------------------------------------
 # Widgets
 # ---------------------------------------------------------------------------
+
+
+def check_mark(checked: bool) -> str:
+    """Use distinct shapes even when the terminal maps both colors to the same shade."""
+    return "[✓]" if checked else "[ ]"
+
+
+class CheckList(SelectionList[str]):
+    """Keep SelectionList navigation and its four-cell gutter, including mouse targets."""
+
+    def render_line(self, y: int) -> Strip:
+        # OptionList renders the prompt and attaches the click metadata. Supply
+        # our own gutter in place of SelectionList's color-only block glyphs.
+        line = OptionList.render_line(self, y)
+        index = self.scroll_offset.y + y
+        if not 0 <= index < self.option_count:
+            return line
+        checked = self.get_option_at_index(index).value in self.selected
+        style = next(iter(line)).style or self.rich_style
+        mark = style + RichStyle(bold=checked, meta={"option": index})
+        return Strip([Segment(check_mark(checked) + " ", mark), *line])
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        index = event.style.meta.get("option")
+        if index is not None and 0 <= index < self.option_count:
+            value = self.get_option_at_index(index).value
+            self.tooltip = RichText(plain(value)) if cell_len(value) > 15 else None
+
+
+class CheckBoxControl(Checkbox):
+    def render(self) -> Content:
+        content = Content.assemble(check_mark(self.value) + " ", self.label)
+        return content.stylize_before(self.get_visual_style("toggle--label"))
+
+
+class ChoiceButton(RadioButton):
+    def render(self) -> Content:
+        content = Content.assemble("(●) " if self.value else "( ) ", self.label)
+        return content.stylize_before(self.get_visual_style("toggle--label"))
 
 
 class Gauge(Static):
@@ -2348,12 +2675,15 @@ class Gauge(Static):
         numbers = f"  {value:,} / {total:,}" if total else "  —"
         tail = f"  {detail}" if detail else ""
         avail = self.size.width if self.size.width else 60
-        bar_width = max(6, min(30, avail - 10 - 3 - len(numbers) - len(tail)))
+        if len(numbers) + len(tail) + 5 > avail:
+            tail = ""
+        label = f"{self._label:<10}" if avail - len(numbers) - len(tail) >= 16 else ""
+        bar_width = max(1, min(30, avail - len(label) - len(numbers) - len(tail)))
         filled = int(round(frac * bar_width))
         if low_is_bad:
             color = "#F07178" if frac < 0.1 else "#F0C674" if frac < 0.3 else color
         text = RichText(no_wrap=True, overflow="ellipsis")
-        text.append(f"{self._label:<10}", style="bold")
+        text.append(label, style="bold")
         text.append("━" * filled, style=color)
         text.append("╌" * (bar_width - filled), style="#3A3450")
         text.append(numbers)
@@ -2500,11 +2830,10 @@ class LoginScreen(ModalScreen[str | None]):
             self.app.call_from_thread(self._set_restart_enabled, True)
 
     def _show_code(self, info: dict) -> None:
-        self._verification_uri = info.get("verification_uri", self._verification_uri)
-        self._user_code = info.get("user_code", "")
+        self._user_code = plain(info.get("user_code", ""))
         text = RichText()
         text.append("Open  ", style="bold")
-        text.append(self._verification_uri, style="underline")
+        text.append(self._verification_uri, style=RichStyle(underline=True, link=self._verification_uri))
         text.append("  and enter the code  ", style="bold")
         text.append(f" {self._user_code} ", style="bold reverse")
         self.query_one("#login-code", Static).update(text)
@@ -2514,7 +2843,7 @@ class LoginScreen(ModalScreen[str | None]):
 
     def _set_status(self, message: str) -> None:
         try:
-            self.query_one("#login-status", Static).update(message)
+            self.query_one("#login-status", Static).update(RichText(plain(message)))
         except Exception:
             pass  # screen already dismissed
 
@@ -2587,6 +2916,7 @@ class RepoPickerScreen(ModalScreen[str | None]):
     }
     #picker-box {
         width: 80;
+        max-width: 96%;
         height: 80%;
         border: round $primary;
         background: $surface;
@@ -2624,8 +2954,13 @@ class RepoPickerScreen(ModalScreen[str | None]):
         self.query_one("#picker-search", Input).focus()
         self.load_repos()
 
-    @work(thread=True)
+    @work(thread=True, exit_on_error=False)
     def load_repos(self) -> list[dict]:
+        if self.app.offline:
+            try:
+                return [{"nameWithOwner": repo} for repo in cached_repos()]
+            finally:
+                close_cache()
         return fetch_user_repos()
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
@@ -2641,7 +2976,7 @@ class RepoPickerScreen(ModalScreen[str | None]):
             err = event.worker.error
             msg = ("Not signed in — Esc, then sign in via Settings → General → GitHub access."
                    if isinstance(err, AuthError) else f"Error loading repos: {err}")
-            self.query_one("#picker-status", Static).update(msg)
+            self.query_one("#picker-status", Static).update(RichText(plain(msg)))
 
     def _render_repo_list(self, repos: list[dict]) -> None:
         lst = self.query_one("#repo-list", OptionList)
@@ -2655,7 +2990,7 @@ class RepoPickerScreen(ModalScreen[str | None]):
             if r.get("isFork"):
                 marker += " [fork]"
             label = f"{name}{marker}   {desc}" if desc else f"{name}{marker}"
-            lst.add_option(Option(label, id=name))
+            lst.add_option(Option(RichText(plain(label)), id=name))
 
     @on(Input.Changed, "#picker-search")
     def on_search_changed(self, event: Input.Changed) -> None:
@@ -2740,7 +3075,7 @@ class ConfirmScreen(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(id="confirm-box"):
             yield Label(self._title, id="confirm-title")
-            yield Static(self._message, id="confirm-message")
+            yield Static(plain(self._message), markup=False, id="confirm-message")
             with Horizontal(id="confirm-buttons"):
                 yield Button(self._confirm_label, id="confirm-yes", variant="error")
                 yield Button("Cancel", id="confirm-no")
@@ -2893,8 +3228,8 @@ class NoteBubble(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static(f"{NOTE_MARKER} {self.note.at.astimezone():%Y-%m-%d %H:%M} (local)", classes="bubble-when")
-        yield Static(self.note.text, classes="bubble-text")
-        yield Static(f"Applies to: {self.note.applies_to}", classes="bubble-scope")
+        yield Static(plain(self.note.text), markup=False, classes="bubble-text")
+        yield Static(f"Applies to {plain(self.note.applies_to)}", markup=False, classes="bubble-scope")
         with Horizontal():
             yield Button("Close", id="bubble-close", compact=True)
             yield Button("Edit", id="bubble-edit", variant="primary", compact=True)
@@ -3026,11 +3361,11 @@ class NotesScreen(ModalScreen[bool]):
                 yield Input(placeholder="What changed? e.g. Switched runners to ubuntu-24.04", id="note-text")
             with Horizontal(id="note-scope-row"):
                 with RadioSet(id="note-scope"):
-                    yield RadioButton(f"This job ({self.current_job})", value=True, id="scope-this")
-                    yield RadioButton("Multiple jobs", id="scope-multi")
-                    yield RadioButton("All jobs", id="scope-all")
-                yield SelectionList[str](
-                    *[Selection(name, name, name == self.current_job) for name in self.job_names], id="note-jobs",
+                    yield ChoiceButton(f"This job ({self.current_job})", value=True, id="scope-this")
+                    yield ChoiceButton("Multiple jobs", id="scope-multi")
+                    yield ChoiceButton("All jobs", id="scope-all")
+                yield CheckList(
+                    *[Selection(RichText(plain(name)), name, name == self.current_job) for name in self.job_names], id="note-jobs",
                 )
             with Horizontal(id="note-color-row"):
                 yield Label("Color ", classes="notes-label")
@@ -3124,7 +3459,7 @@ class NotesScreen(ModalScreen[bool]):
         table.add_columns(" ", "When (local)", "Applies to", "Note")
         for n in self._notes:
             dot = RichText("●", style=n.color or DEFAULT_NOTE_COLOR)
-            table.add_row(dot, f"{n.at.astimezone():%Y-%m-%d %H:%M}", n.applies_to, n.text, key=str(n.id))
+            table.add_row(dot, f"{n.at.astimezone():%Y-%m-%d %H:%M}", RichText(plain(n.applies_to)), RichText(plain(n.text)), key=str(n.id))
         has = bool(self._notes)
         table.display = has
         self.query_one("#notes-empty").display = not has
@@ -3152,7 +3487,7 @@ class NotesScreen(ModalScreen[bool]):
             log.info("Updated note %d", self._editing.id)
         else:
             notes_add(self.repo, when, text, scope, color_value)
-            log.info("Added note at %s: %s", when.isoformat(), text[:60])
+            log.info("Added note at %s", when.isoformat())
         self.changed = True
         self._set_editing(None)
         self._reload()
@@ -3255,6 +3590,7 @@ class SettingsScreen(Screen[bool]):
     .settings-actions Button {
         margin-right: 1;
     }
+    #general { overflow-y: auto; scrollbar-size-vertical: 1; }
     #general Input {
         width: 12;
     }
@@ -3372,13 +3708,13 @@ class SettingsScreen(Screen[bool]):
                     classes="settings-hint",
                 )
                 yield Label("Outliers", classes="settings-heading")
-                yield Checkbox("Hide outlier runs on the Trends tab", value=self.cfg.outlier_filter, id="outlier-filter")
+                yield CheckBoxControl("Hide outlier runs on the Trends tab", value=self.cfg.outlier_filter, id="outlier-filter")
                 with Horizontal(id="outlier-row"):
                     yield Label("Sensitivity k")
                     yield Input(value=f"{self.cfg.outlier_k:g}", type="number", id="outlier-k")
                     yield Label("Window (runs)")
                     yield Input(value=str(self.cfg.outlier_window), type="integer", id="outlier-window")
-                yield Checkbox("Also hide unusually fast runs", value=self.cfg.outlier_both, id="outlier-both")
+                yield CheckBoxControl("Also hide unusually fast runs", value=self.cfg.outlier_both, id="outlier-both")
                 yield Static(
                     "Hampel filter: a run is hidden when it is more than k robust deviations (median absolute "
                     "deviation) away from the median of the surrounding window. Transient spikes — a flaky runner, "
@@ -3402,18 +3738,19 @@ class SettingsScreen(Screen[bool]):
                     classes="settings-hint",
                 )
                 yield Label("GitHub access  (applies to every repository)", classes="settings-heading")
-                gh_ok = gh_cli_available()
-                mode = auth_mode()
-                with RadioSet(id="auth-mode"):
-                    yield RadioButton("GitHub CLI — reuse the login from `gh auth login`", value=mode == "gh",
+                gh_ok = not self.app.offline and gh_cli_available()
+                mode = "offline" if self.app.offline else auth_mode()
+                with RadioSet(id="auth-mode", disabled=self.app.offline):
+                    yield ChoiceButton("GitHub CLI — reuse the login from `gh auth login`", value=mode == "gh",
                                       id="auth-gh", disabled=not gh_ok)
-                    yield RadioButton("Built-in sign-in — authorize in your browser, or paste a token",
+                    yield ChoiceButton("Built-in sign-in — authorize in your browser, or paste a token",
                                       value=mode == "rest", id="auth-rest")
-                yield Static(auth_status_text(), id="auth-status", classes="settings-hint")
-                with Horizontal(id="auth-row"):
+                yield Static("Offline" if self.app.offline else auth_status_text(), id="auth-status", classes="settings-hint")
+                with Horizontal(id="auth-row", disabled=self.app.offline):
                     yield Button("Sign in…", id="auth-login", variant="primary")
                     yield Button("Sign out of built-in login", id="auth-logout", disabled=not AUTH_FILE.exists())
-                yield Static(self._auth_help_text(gh_ok), id="auth-help", classes="settings-hint")
+                if not self.app.offline:
+                    yield Static(self._auth_help_text(gh_ok), id="auth-help", classes="settings-hint")
             with Vertical(id="groups"):
                 yield Static(
                     "Combine jobs that should be treated as one — matrix shards like Tests (1) / Tests (2), or a "
@@ -3423,7 +3760,7 @@ class SettingsScreen(Screen[bool]):
                     classes="settings-hint",
                 )
                 yield Label("Jobs  (check the ones to group)", classes="settings-heading")
-                yield SelectionList[str](id="group-members")
+                yield CheckList(id="group-members")
                 yield Static("", id="group-editing", classes="settings-hint")
                 with Horizontal(id="group-form"):
                     yield Input(placeholder="Group name", id="group-name")
@@ -3558,9 +3895,9 @@ class SettingsScreen(Screen[bool]):
         for name in names:
             status = (RichText("✗ excluded", style="#F07178") if name in excluded
                       else RichText("✓ included", style="#86D9A6"))
-            row: list = [status, name]
+            row: list = [status, RichText(plain(name))]
             if extra:
-                row.append(extra[1].get(name, ""))
+                row.append(RichText(plain(extra[1].get(name, ""))))
             row.append(str(counts.get(name, 0)))
             table.add_row(*row, key=name)
         if names:
@@ -3574,7 +3911,7 @@ class SettingsScreen(Screen[bool]):
         with self.prevent(SelectionList.SelectedChanged):
             members.clear_options()
             for name in sorted(raw, key=lambda n: (-raw[n], n)):
-                label = RichText(name)
+                label = RichText(plain(name))
                 if name in m2g:
                     label.append(f"  → {m2g[name]}", style="bold #B4A3F7")
                 label.append(f"  ({raw[name]})", style="#A9A3BD")
@@ -3584,7 +3921,7 @@ class SettingsScreen(Screen[bool]):
         table.clear(columns=True)
         table.add_columns("Group", "Members")
         for group in sorted(self.cfg.job_groups):
-            table.add_row(group, ", ".join(self.cfg.job_groups[group]), key=group)
+            table.add_row(RichText(plain(group)), RichText(plain(", ".join(self.cfg.job_groups[group]))), key=group)
         if self.cfg.job_groups:
             table.move_cursor(row=min(cursor, len(self.cfg.job_groups) - 1))
 
@@ -4082,11 +4419,12 @@ class DateRangeScreen(ModalScreen[tuple[date, date] | None]):
 
 MAX_BRANCH_OPTIONS = 12
 DEFAULT_BRANCHES = ("main", "master", "develop", "dev", "trunk")
-TIME_RANGE_BUTTONS = [("1d", "Day"), ("1m", "Mo"), ("3m", "3Mo"), ("6m", "6Mo"), ("1y", "1Yr"), ("all", "All")]
+TIME_RANGE_BUTTONS = [("1d", "1 day"), ("1m", "1 mo"), ("3m", "3 mo"),
+                      ("6m", "6 mo"), ("1y", "1 yr"), ("all", "All")]
 CUSTOM_RANGE = "custom"
 
 
-class FilterSidebar(Vertical):
+class FilterSidebar(VerticalScroll):
     """Workflow / job / branch / time-range / display filters.
 
     Lives inside each data tab (Trends, Runs). The App owns the selected
@@ -4099,18 +4437,29 @@ class FilterSidebar(Vertical):
     FilterSidebar {
         width: 30;
         height: 1fr;
-        border-right: solid $secondary;
-        padding: 1 0 1 1;
+        border-right: solid $panel;
+        padding: 0 1;
+        scrollbar-size-vertical: 1;
         background: $surface;
     }
     FilterSidebar > Label {
         text-style: bold;
         color: $primary;
+        width: 100%;
     }
     FilterSidebar OptionList, FilterSidebar SelectionList, FilterSidebar Checkbox {
         background: $surface;
         border: none;
         padding: 0;
+        scrollbar-size-vertical: 1;
+    }
+    FilterSidebar .workflow-select:ansi:blur > .option-list--option-highlighted,
+    FilterSidebar .job-select:ansi:blur > .option-list--option-highlighted {
+        text-style: bold underline;
+    }
+    FilterSidebar CheckList:blur > .option-list--option-highlighted {
+        background: $surface;
+        text-style: none;
     }
     /* List heights are set in fit_lists(): sized to content, shrunk only when they
        don't all fit, so filters stay packed at the top. */
@@ -4129,20 +4478,30 @@ class FilterSidebar(Vertical):
     FilterSidebar .time-range-bar Button {
         min-width: 4;
         width: 100%;
+        height: 1;
+        text-wrap: nowrap;
+        padding: 0;
         background: $panel;
-        color: $text-muted;
+        color: $text;
+        text-style: none;
     }
     FilterSidebar .time-range-bar Button:hover {
         background: $secondary 40%;
         color: $text;
+        text-style: underline;
     }
     FilterSidebar .time-range-bar Button.tr-custom {
         column-span: 3;
+        background: $surface;
+        color: $primary;
     }
     FilterSidebar .time-range-bar Button.-selected {
         background: $primary;
         color: $background;
         text-style: bold;
+    }
+    FilterSidebar .time-range-bar Button:focus {
+        text-style: bold underline;
     }
     FilterSidebar OptionList:focus, FilterSidebar SelectionList:focus {
         border: none;
@@ -4150,19 +4509,20 @@ class FilterSidebar(Vertical):
     """
 
     def compose(self) -> ComposeResult:
-        yield Label("Workflow")
+        yield Label("WORKFLOW")
         yield OptionList(classes="workflow-select")
-        yield Label("Job")
+        yield Label("JOB")
         yield OptionList(classes="job-select")
-        yield Label("Branches")
-        yield SelectionList[str](classes="branch-select")
-        yield Label("Time Range")
+        yield Label("BRANCHES")
+        yield CheckList(classes="branch-select")
+        yield Label("RANGE")
         with Horizontal(classes="time-range-bar"):
             for key, label in TIME_RANGE_BUTTONS:
-                yield Button(label, name=key, classes="tr", compact=True)
-            yield Button("Custom", name=CUSTOM_RANGE, classes="tr tr-custom", compact=True)
-        yield Label("Display")
-        yield Checkbox("Y-axis from 0", value=False, classes="y-from-zero")
+                span = TIME_RANGES[key]
+                hint = f"Last {span.days} days" if span and span.days > 1 else "Last 24 hours" if span else "All time"
+                yield Button(label, name=key, classes="tr", compact=True, tooltip=hint)
+            yield Button("Custom dates…", name=CUSTOM_RANGE, classes="tr tr-custom", compact=True)
+        yield CheckBoxControl("Start Y-axis at zero", value=False, classes="y-from-zero")
 
     def populate(
         self,
@@ -4176,44 +4536,48 @@ class FilterSidebar(Vertical):
         with app.prevent(OptionList.OptionHighlighted, SelectionList.SelectedChanged, Checkbox.Changed):
             wf = self.query_one(".workflow-select", OptionList)
             wf.clear_options()
-            wf.add_options([Option(n, id=n) for n in workflows])
+            wf.add_options([Option(RichText(plain(n)), id=n) for n in workflows])
             wf.highlighted = workflows.index(selected_workflow) if selected_workflow in workflows else 0
 
             jl = self.query_one(".job-select", OptionList)
             jl.clear_options()
-            jl.add_options([Option(n, id=n) for n in jobs])
+            jl.add_options([Option(RichText(plain(n)), id=n) for n in jobs])
             jl.highlighted = jobs.index(selected_job) if selected_job in jobs else 0
 
             bl = self.query_one(".branch-select", SelectionList)
+            cursor = bl.highlighted or 0
             bl.clear_options()
-            bl.add_options([Selection(f"{b}  ({c})", b, b in selected_branches) for b, c in branches])
+            # Reserve the check mark and one scrollbar cell, even on the hidden tab.
+            options = []
+            for branch, count in branches:
+                label = RichText(plain(branch))
+                suffix = f"  {count:>5,}"
+                label.truncate(22 - len(suffix), overflow="ellipsis", pad=True)
+                label.append(suffix)
+                options.append(Selection(label, branch, branch in selected_branches))
+            bl.add_options(options)
+            bl.highlighted = cursor if branches else None
 
             for btn in self.query(".time-range-bar Button"):
                 btn.set_class(btn.name == timerange, "-selected")
                 if btn.name == CUSTOM_RANGE:
-                    btn.label = f"{custom_range[0]} → {custom_range[1]}" if custom_range else "Custom"
+                    btn.label = f"{custom_range[0]} → {custom_range[1]}" if custom_range else "Custom dates…"
 
             self.query_one(".y-from-zero", Checkbox).value = y_from_zero
         self.call_after_refresh(self.fit_lists)
 
-    MIN_LIST_ROWS = 3
+    MIN_LIST_ROWS = 2
 
     @staticmethod
     def _rows_needed(widget: OptionList) -> int:
         """Rows to show every option: OptionList wraps long labels (SelectionList truncates)."""
         if isinstance(widget, SelectionList):
             return widget.option_count
-        width = widget.content_size.width or 28
-        rows = 0
-        for i in range(widget.option_count):
-            prompt = widget.get_option_at_index(i).prompt
-            text = prompt if isinstance(prompt, str) else getattr(prompt, "plain", str(prompt))
-            rows += max(1, -(-len(text) // width))  # ceil
-        return rows
+        return widget.get_content_height(widget.size, widget.app.size, widget.content_size.width or 27)
 
     def fit_lists(self) -> None:
         """Give each list exactly the rows its items need; if the three together
-        overflow the sidebar, share the free space (water-fill, min 3 rows each) so
+        overflow the sidebar, share the free space (water-fill, min 2 rows each) so
         only the lists that don't fit become scrollable."""
         lists = [
             self.query_one(".workflow-select", OptionList),
@@ -4239,11 +4603,115 @@ class FilterSidebar(Vertical):
                 remaining -= heights[i]
         for widget, h in zip(lists, heights):
             widget.styles.height = h
+            widget.call_after_refresh(widget.scroll_to_highlight)
 
 
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
+
+
+def job_times(run: RunData) -> dict[str, float]:
+    groups: dict[str, list[float]] = {}
+    for job in run.jobs:
+        groups.setdefault(job.base_name, []).append(job.duration_s)
+    return {name: sum(times) / len(times) for name, times in groups.items()}
+
+
+def duration_bars(ranked: list[tuple[float, str, int]], width: int, palette: PlotPalette,
+                  *, steps: bool = False) -> RichText:
+    """Pair every bar with its own label and value, even on a narrow terminal."""
+    if not ranked:
+        return RichText()
+    values = [f"{d:.1f}s" if steps else fmt_duration(d) for d, _, _ in ranked]
+    value_width = max(6, max(map(len, values)))
+    count_width = max(4, len(f"{max(n for _, _, n in ranked):,}"))
+    remaining = width - value_width - count_width - 6
+    label_width = min(40, remaining * 2 // 3, max(12, max(cell_len(name) for _, name, _ in ranked)))
+    bar_width = remaining - label_width
+    result = RichText()
+    heading = "Steps" if steps else "Longest jobs"
+    result.append(heading.ljust(label_width + bar_width + 2), style=f"bold {palette.primary}")
+    statistic = "Mean" if steps else "Median"
+    result.append(f"  {statistic:>{value_width}}  {'Runs':>{count_width}}", style=palette.muted)
+    for (duration, name, count), value in zip(ranked, values):
+        label = RichText(plain(name))
+        label.truncate(label_width, overflow="ellipsis", pad=True)
+        result.append("\n").append_text(label).append("  ")
+        filled = max(int(duration > 0), round(bar_width * duration / max(1, ranked[0][0])))
+        result.append("━" * filled, style=palette.primary)
+        result.append("─" * (bar_width - filled), style=palette.muted)
+        result.append(f"  {value:>{value_width}}", style=palette.success)
+        result.append(f"  {count:>{count_width},}", style=palette.muted)
+    return result
+
+
+def ranked_jobs(runs: list[RunData], width: int, palette: PlotPalette) -> RichText:
+    """Rank the slowest typical jobs, weighting each run equally across shards."""
+    by_job: dict[str, list[float]] = {}
+    for run in runs:
+        for name, value in job_times(run).items():
+            by_job.setdefault(name, []).append(value)
+    ranked = sorted(((median(values), name, len(values)) for name, values in by_job.items()), reverse=True)
+    return duration_bars(ranked[:8], width, palette)
+
+
+class RunScreen(ModalScreen):
+    """Inspect the cached jobs and steps without another GitHub request."""
+
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("c", "copy_url", "Copy URL"),
+        Binding("o", "open_run", "Open on GitHub"),
+    ]
+    DEFAULT_CSS = """
+    RunScreen { align: center middle; }
+    #run-detail { width: 92%; max-width: 104; height: 88%; background: $surface;
+                  border: round $primary; padding: 1 2; }
+    #run-link { color: $primary; text-style: bold; }
+    #run-detail-title { text-style: bold; max-height: 3; }
+    #run-jobs { margin: 1 0; scrollbar-size-vertical: 1; }
+    #run-actions { height: 1; }
+    #run-actions Button { margin-right: 1; width: auto; min-width: 8; }
+    """
+
+    def __init__(self, repo: str, run: RunData):
+        super().__init__()
+        self.url = github_url(repo, run.run_id)
+        self.record = run
+
+    def compose(self) -> ComposeResult:
+        run = self.record
+        with Vertical(id="run-detail"):
+            yield Static(RichText(f"↗ Run #{run.run_id}", style=RichStyle(link=self.url)), id="run-link")
+            yield Static(plain(run.title), markup=False, id="run-detail-title")
+            yield Static(plain(f"{workflow_label(run)}  /  {run.branch}  ·  {run.created_at:%Y-%m-%d %H:%M} UTC"
+                               f"  ·  {fmt_duration(run.total_duration_s)}"), markup=False)
+            with VerticalScroll(id="run-jobs"):
+                details = RichText()
+                for job in sorted(run.jobs, key=lambda j: j.started_at):
+                    details.append(f"{fmt_duration(job.duration_s):>9}   {plain(job.name)}\n",
+                                   style=f"bold {self.app.palette.primary}")
+                    for step in job.steps:
+                        details.append(f"{fmt_duration(step.duration_s):>9}     {plain(step.name)}\n")
+                yield Static(details or "No successful job timings recorded.")
+            with Horizontal(id="run-actions"):
+                yield Button("o Open GitHub", id="open-run", compact=True, variant="primary")
+                yield Button("c Copy URL", id="copy-url", compact=True)
+                yield Button("Esc Close", id="close-run", compact=True)
+
+    @on(Button.Pressed, "#close-run")
+    def action_close(self) -> None:
+        self.dismiss()
+
+    @on(Button.Pressed, "#copy-url")
+    def action_copy_url(self) -> None:
+        self.app.copy_to_clipboard(self.url)
+        self.notify("Sent run URL to terminal clipboard")
+
+    @on(Button.Pressed, "#open-run")
+    def action_open_run(self) -> None:
+        self.app.open_url(self.url)
 
 
 class GHAExplorerApp(App):
@@ -4260,10 +4728,51 @@ class GHAExplorerApp(App):
         scrollbar-background-active: $background;
         scrollbar-corner-color: $background;
     }
-    #trends-header {
+    #brand-row {
+        height: 1;
+        background: $panel;
+    }
+    #brand {
+        width: auto;
+        background: $primary;
+        color: $background;
+        text-style: bold;
+        padding: 0 1;
+    }
+    #repo-label {
+        width: 1fr;
+        height: 1;
+        color: $accent;
+        text-style: bold;
+        padding: 0 2;
+    }
+    #api-counter {
+        width: auto;
+        height: 1;
+        margin-right: 2;
+        color: $text;
+    }
+    #trends-header, #run-tools {
         height: 1;
         padding: 0 1;
     }
+    #metrics {
+        height: 2;
+        background: $surface;
+        padding: 0 1;
+        margin-top: 1;
+        display: none;
+    }
+    #metrics Static {
+        width: 1fr;
+        height: 2;
+    }
+    #run-tools { margin-bottom: 1; }
+    #run-search { width: 1fr; height: 1; border: none; background: $panel; }
+    #run-count { width: auto; color: $accent; margin-left: 1; }
+    #runs-table { scrollbar-size: 1 1; }
+    #runs-table > .datatable--header { background: $panel; color: $accent; text-style: bold; }
+    #runs-table > .datatable--even-row { background: $surface; }
     #trends-stats {
         width: 1fr;
         height: 1;
@@ -4272,16 +4781,15 @@ class GHAExplorerApp(App):
         width: auto;
         height: 1;
         margin-left: 2;
-        color: $error;
+        color: $primary;
         text-style: bold;
     }
     #notes-button:hover {
         text-style: bold reverse;
     }
-    /* Top bar: tabs at the far left, sync status inline, repo at the far right */
     #top-bar {
         height: 2;
-        background: $panel;
+        background: $surface;
     }
     #tabs {
         width: 22;  /* refined to the exact tab widths in _fit_tabs() */
@@ -4295,12 +4803,6 @@ class GHAExplorerApp(App):
         width: 1fr;
         height: 1;
         color: $text;
-    }
-    #repo-label {
-        width: auto;
-        height: 1;
-        color: $text-muted;
-        padding: 0 1;
     }
     #settings-button {
         min-width: 3;
@@ -4344,8 +4846,10 @@ class GHAExplorerApp(App):
         background: $surface;
         display: none;
     }
-    /* The < / > sidebar toggle: one per tab, on its own layer, docked bottom and
-       offset so it sits astride the sidebar's border line (see _apply_sidebar_visibility). */
+    #main-footer.narrow FooterKey.-command-palette {
+        display: none;
+    }
+    /* Keep the toggle inside the filter area so it doesn't cover chart labels. */
     .sidebar-toggle {
         layer: toggles;
         dock: bottom;
@@ -4368,6 +4872,10 @@ class GHAExplorerApp(App):
     }
     #status-cards {
         height: auto;
+    }
+    #database-path {
+        height: auto;
+        color: $text-muted;
         margin-bottom: 1;
     }
     .card {
@@ -4420,12 +4928,14 @@ class GHAExplorerApp(App):
     }
     #log-view {
         height: 1fr;
+        min-height: 5;
         border: round $secondary;
         background: $surface;
         padding: 0 1;
     }
     """
     BINDINGS = [
+        Binding("slash", "search_runs", "Search", show=False),
         Binding("q", "quit", "Quit"),
         # Regular terminal exits work too, with no "press ctrl+q" lecture. Priority so
         # they win over widget bindings (Input's ctrl+c is "copy" — quitting matters more).
@@ -4433,7 +4943,7 @@ class GHAExplorerApp(App):
         Binding("ctrl+d", "quit_unless_editing", "Quit", show=False, priority=True),
         Binding("r", "refresh", "Refresh"),
         Binding("R", "full_rescan", "Full rescan", show=False),
-        Binding("s", "switch_repo", "Switch Repo"),
+        Binding("s", "switch_repo", "Repo"),
         Binding("f", "toggle_sidebar", "Filters"),
         Binding("n", "open_notes", "Notes"),
         Binding("comma", "open_settings", "Settings"),
@@ -4450,10 +4960,21 @@ class GHAExplorerApp(App):
     selected_timerange: reactive[str] = reactive("all", init=False)
     loading: reactive[bool] = reactive(False)
 
-    def __init__(self, initial_repo: str | None = None, theme_name: str | None = None):
-        super().__init__()
+    def __init__(self, initial_repo: str | None = None, theme_name: str | None = None,
+                 *, offline: bool = False, progress: str = "auto"):
+        # Resolve ANSI indexes before Textual's monochrome filter. Otherwise
+        # both native foreground and background are interpreted as RGB black.
+        super().__init__(ansi_color=False if "NO_COLOR" in os.environ else None)
+        self.offline = offline
+        self._native_progress = progress == "always" or (progress == "auto" and supports_progress())
+        self._last_progress = ""
+        self._next_probe = self._next_cache_check = 0.0
+        self._pending_repo: str | None = None
+        self._displayed_runs: list[RunData] = []
+        self._search_timer = None
+        self._focus_search = False
         self._initial_repo = initial_repo
-        self._resize_timer = None
+        self._chart_resize_timer = None
         self._force_backfill = False
         self._selected_branches: set[str] = set()
         self._y_from_zero = False
@@ -4472,7 +4993,7 @@ class GHAExplorerApp(App):
     # App-level keys only make sense on the main screen; hide them (and stop them
     # firing) while Settings, the notes manager, the picker or a dialog is on top.
     MAIN_SCREEN_ACTIONS = {
-        "refresh", "full_rescan", "switch_repo", "toggle_sidebar", "open_notes",
+        "search_runs", "refresh", "full_rescan", "switch_repo", "toggle_sidebar", "open_notes",
         "open_settings", "close_bubbles", "tab_trends", "tab_runs", "tab_status",
     }
 
@@ -4485,19 +5006,28 @@ class GHAExplorerApp(App):
 
     @property
     def palette(self) -> PlotPalette:
-        try:
-            return PlotPalette.from_theme(self.current_theme)
-        except Exception:
-            return DEFAULT_PALETTE
+        return PlotPalette.from_theme(self.current_theme, self.ansi_theme, self.native_ansi_color)
+
+    def _theme_changed(self, theme: Theme) -> None:
+        # CSS updates automatically. Rich text and plotext charts embed colors
+        # at render time, so refresh them without changing filters or syncing.
+        log.info("Theme changed to %s", theme.name)
+        self._next_cache_check = 0.0
+        self._update_status_bar(*getattr(self, "_status_parts", ("", "")))
+        if self.current_repo:
+            self._render_active_tab()
 
     # -- Layout --
 
     def compose(self) -> ComposeResult:
+        with Horizontal(id="brand-row"):
+            yield Static("▶ GHA EXPLORER", id="brand")
+            yield Static("", id="repo-label")
+            yield Static("", id="api-counter")
+            yield Button("⚙", id="settings-button", compact=True, tooltip="Settings (,)")
         with Horizontal(id="top-bar"):
             yield Tabs(Tab("Trends", id="trends"), Tab("Runs", id="runs-tab"), Tab("Status", id="status-tab"), id="tabs")
             yield Static("Loading...", id="status-bar")
-            yield Static("", id="repo-label")
-            yield Button("⚙", id="settings-button", compact=True, tooltip="Settings (,)")
         with ContentSwitcher(initial="trends", id="content"):
             with Horizontal(id="trends"):
                 yield Vertical(classes="sidebar-strip")
@@ -4507,14 +5037,21 @@ class GHAExplorerApp(App):
                     with Horizontal(id="trends-header"):
                         yield Static("", id="trends-stats")
                         yield Static("", id="notes-button")
+                    with Horizontal(id="metrics"):
+                        for key in ("avg", "median", "p95", "min", "max", "stdev"):
+                            yield Static(id=f"metric-{key}")
                     with VerticalScroll(id="trends-scroll"):
                         yield TrendChart(id="trends-body")
             with Horizontal(id="runs-tab"):
                 yield Vertical(classes="sidebar-strip")
                 yield FilterSidebar()
                 yield Button("<", classes="sidebar-toggle", compact=True)
-                yield DataTable(id="runs-table", classes="tab-body")
-            with Vertical(id="status-tab", classes="status-pane"):
+                with Vertical(classes="tab-body"):
+                    with Horizontal(id="run-tools"):
+                        yield Input(placeholder="/  Search title, branch, workflow or ID", id="run-search", compact=True)
+                        yield Static(id="run-count")
+                    yield DataTable(id="runs-table", cursor_type="row", zebra_stripes=True, fixed_columns=1)
+            with VerticalScroll(id="status-tab", classes="status-pane"):
                 with Horizontal(id="status-cards"):
                     with Vertical(classes="card", id="card-sync"):
                         yield Label("Sync", classes="card-title")
@@ -4525,7 +5062,7 @@ class GHAExplorerApp(App):
                         with Horizontal(classes="card-title-row"):
                             yield Label("GitHub API", classes="card-title")
                             yield Button("↻", id="api-refresh", classes="card-refresh", compact=True,
-                                         tooltip="Re-check the budget now (free — conditional request)")
+                                         tooltip="Check GitHub quota now")
                         yield Static("", id="api-status")
                         yield Gauge("Remaining", id="rate-gauge")
                         yield Static("", id="api-details")
@@ -4535,17 +5072,25 @@ class GHAExplorerApp(App):
                             yield Button("↻", id="cache-refresh", classes="card-refresh", compact=True,
                                          tooltip="Recount the cache now")
                         yield Static("", id="cache-details")
+                yield Static(str(CACHE_DB), id="database-path", markup=False)
                 with Horizontal(id="log-title-row"):
-                    yield Label("Log  (INFO+ · full DEBUG log in gha_explorer.log)", id="log-title")
+                    log_title = Label("Activity log", id="log-title")
+                    log_title.tooltip = "Full debug log in gha_explorer.log"
+                    yield log_title
                     yield Static(_about_text(), id="status-version")
                 yield RichLog(id="log-view", highlight=False, markup=False, wrap=True, max_lines=1000)
-        yield Footer()
+        yield Footer(id="main-footer")
 
     def on_mount(self) -> None:
-        log.info("App mounted (theme=%s)", self.theme)
+        log.info("App mounted (theme=%s, monochrome=%s)", self.theme, self.no_color)
+        self.theme_changed_signal.subscribe(self, self._theme_changed)
         self._apply_sidebar_visibility()
         self.call_after_refresh(self._fit_tabs)
         self.set_interval(0.25, self._tick)
+        if self.offline:
+            self.query_one("#api-refresh", Button).disabled = True
+            self._begin()
+            return
         resolve_token()
         if AUTH.token is None:
             self._update_status_bar("", "Sign in to GitHub to begin...")
@@ -4554,6 +5099,7 @@ class GHAExplorerApp(App):
             self._begin()
 
     def action_quit(self) -> None:
+        self._send_progress(None)
         STATS.stop_requested = True  # lets a worker sleeping through a rate-limit reset exit promptly
         self.exit()
 
@@ -4577,12 +5123,17 @@ class GHAExplorerApp(App):
 
     def _begin(self) -> None:
         """Start up once credentials are in place: budget probe, then the repo."""
-        self._probe_api_budget()
-        self.set_interval(60, self._probe_api_budget)  # free (304), so the idle display stays current
+        if not self.offline:
+            self._check_budget_age()
+            self.set_interval(5, self._check_budget_age)
         # --repo wins; then the GitHub repo of the directory we were launched in (so
         # `uvx gha-explorer` inside a checkout just works); then the last-used repo.
         detected = None if self._initial_repo else detect_current_repo()
         repo = self._initial_repo or detected or settings_get(GLOBAL_SCOPE, "current_repo")
+        if self.offline and not self._initial_repo:
+            cached = cached_repos()
+            repo = next((r for r in (detected, settings_get(GLOBAL_SCOPE, "current_repo")) if r in cached), None)
+            detected = None
         if detected and detected != settings_get(GLOBAL_SCOPE, "current_repo"):
             log.info("Detected %s from the current directory", detected)
             self.notify(f"Exploring {detected} — detected from the current directory. Press s to switch.", timeout=6)
@@ -4601,24 +5152,32 @@ class GHAExplorerApp(App):
         """Activate the given repo — load its cached data and start the fetch."""
         log.info("Using repo: %s", repo)
         self.current_repo = repo
-        self.query_one("#repo-label", Static).update(repo)
+        self._next_cache_check = 0.0
+        self.query_one("#repo-label", Static).update(RichText(plain(repo), style=RichStyle(link=github_url(repo))))
+        self.query_one("#run-search", Input).value = ""
         settings_set(GLOBAL_SCOPE, "current_repo", repo)
         self._load_filters(repo)
         self._notes = notes_list(repo)
         self._config = load_repo_config(repo)
+        self._displayed_runs = []
         cached = cache_load_all(repo)
         self.runs = cached
         ensure_branch_inclusion(self._config, cached)  # in memory; persisted only if the user edits branches
         self._view_runs = apply_repo_config(cached, self._config)
         self._populate_sidebar()
+        if self.offline:
+            STATS.set_phase("offline", "Local cache only")
+            self._update_status_bar(self._cache_status_text(), "")
+            self.call_after_refresh(self._render_active_tab)
+            return
         if cached:
             log.info("Showing %d cached runs immediately", len(cached))
             self._update_status_bar(self._cache_status_text(), "Syncing...")
-            self.set_timer(0.1, self._render_all_tabs)
+            self.set_timer(0.1, self._render_active_tab)
         else:
             self._update_status_bar(f"{repo}: no cache", "First load — fetching from GitHub...")
-            self._render_all_tabs()
-        self._start_fetch()
+            self._render_active_tab()
+        self._start_fetch(cached=cached)
 
     def _on_repo_picked(self, repo: str | None) -> None:
         if not repo:
@@ -4626,6 +5185,7 @@ class GHAExplorerApp(App):
                 self.exit()
             return
         if self.loading:
+            self._pending_repo = repo
             self.notify("A sync is still running — switching repo after it finishes.", severity="warning")
             return
         self._use_repo(repo)
@@ -4640,27 +5200,31 @@ class GHAExplorerApp(App):
             self._status_parts = (cache_msg, activity_msg)
             status = self.query_one("#status-bar", Static)
             text = RichText()
-            if cache_msg:
-                text.append(cache_msg)
+            if cache_msg and not (self.loading and self.size.width < 110):
+                text.append(cache_msg, style=self.palette.muted)
             if activity_msg:
-                if cache_msg:
-                    text.append("  ·  ", style="#3A3450")
-                text.append(activity_msg, style=self.palette.primary_hex)
+                if text.plain:
+                    text.append("  │  ", style=self.palette.muted)
+                text.append(plain(activity_msg), style=self.palette.primary)
             rl = rate_limit_view(STATS.snapshot())
-            self._status_rl_shown = (rl or {}).get("remaining"), (rl or {}).get("limit")
-            # The budget is only interesting once some of it has been spent (the Status
-            # tab always shows the full gauge).
-            if rl and rl["remaining"] < rl["limit"]:
-                text.append("  ·  ", style="#3A3450")
+            self._status_rl_shown = (rl or {}).get("remaining"), (rl or {}).get("limit"), STATS.api_calls
+            counter = RichText()
+            if self.offline:
+                counter.append("◌ OFFLINE", style=self.palette.muted)
+            elif rl:
                 frac = rl["remaining"] / rl["limit"]
-                color = self.palette.error_hex if frac < 0.1 else self.palette.warning_hex if frac < 0.3 else self.palette.muted_hex
-                label = f"API {rl['remaining']:,}/{rl['limit']:,}"
-                if rl["remaining"] == 0 and rl.get("reset"):
-                    label += f" · resets {fmt_reset(rl['reset'])}"
-                text.append(label, style=color)
-            status.update(text if text.plain else "Loading...")
+                color = self.palette.error if frac < 0.1 else self.palette.warning if frac < 0.3 else self.palette.success
+                counter.append("API ", style=self.palette.muted)
+                counter.append(f"{rl['remaining']:,}", style=f"bold {color}")
+                counter.append(f"/{rl['limit']:,} left")
+            elif not self.offline:
+                counter.append("API —", style=self.palette.muted)
+            if not self.offline and self.size.width >= 76:
+                counter.append(f"  ·  {STATS.api_calls:,} requests")
+            self.query_one("#api-counter", Static).update(counter)
+            status.update(text if text.plain else "Loading…")
         except Exception:
-            pass
+            log.debug("Status bar unavailable", exc_info=True)
 
     def _cache_status_text(self) -> str:
         runs = self.runs
@@ -4668,7 +5232,7 @@ class GHAExplorerApp(App):
             return "No cached data"
         oldest = runs[0].created_at.strftime("%Y-%m-%d")
         newest = runs[-1].created_at.strftime("%Y-%m-%d")
-        return f"{len(runs)} runs ({oldest} → {newest})"
+        return f"{len(runs):,} runs  {oldest} → {newest}" if self.size.width >= 115 else f"{len(runs):,} runs"
 
     @staticmethod
     def _rate_limit_wait_text(s: dict, short: bool = False) -> str | None:
@@ -4693,19 +5257,30 @@ class GHAExplorerApp(App):
             return f"{labels[s['phase']]}  {bar}  {pct}% ({done:,}/{total:,}){tail}"
         return s["message"] or ("Syncing..." if self.loading else "Idle")
 
+    def _send_progress(self, stats: dict | None) -> None:
+        if not self._native_progress or self.is_headless or not sys.__stderr__.isatty():
+            return
+        if stats is None and not self._last_progress:
+            return
+        sequence = progress_sequence(stats)
+        if sequence != self._last_progress and self._driver:
+            self._driver.write(sequence)
+            self._last_progress = sequence if stats else ""
+
     def _tick(self) -> None:
         """Quarter-second heartbeat: drain logs, refresh status bar + Status tab."""
         try:
             self._drain_logs()
             s = STATS.snapshot()
+            self._send_progress(s if self.loading else None)
             if self.loading:
                 self._update_status_bar(self._cache_status_text(), self._activity_text(s))
                 if not self.runs and self.current_repo:
                     self._render_first_sync_panel(s)
             else:
-                # Idle: the 30 s rate-limit poll keeps updating; redraw the bar when the numbers move
+                # Idle probes may update the quota even without a sync.
                 rl = rate_limit_view(s) or {}
-                if (rl.get("remaining"), rl.get("limit")) != getattr(self, "_status_rl_shown", (None, None)):
+                if (rl.get("remaining"), rl.get("limit"), s["api_calls"]) != getattr(self, "_status_rl_shown", (None, None)):
                     self._update_status_bar(*getattr(self, "_status_parts", ("", "")))
             self._render_status(s)
         except Exception:
@@ -4847,32 +5422,32 @@ class GHAExplorerApp(App):
 
         # -- header
         out = RichText()
-        out.append(f"First sync of {self.current_repo}", style=f"bold {p.primary_hex}")
-        out.append(f"   elapsed {fmt_elapsed(total_elapsed)}", style=p.muted_hex)
+        out.append(f"First sync of {self.current_repo}", style=f"bold {p.primary}")
+        out.append(f"   elapsed {fmt_elapsed(total_elapsed)}", style=p.muted)
         if remaining is not None and current < len(self.FIRST_SYNC_STEPS):
             out.append(f"   ·   about {fmt_elapsed(remaining) if remaining >= 10 else 'a few seconds'} left",
-                       style=p.muted_hex)
+                       style=p.muted)
         out.append("\n")
         out.append(
             f"GitHub's API hands out 100 runs per request (about {max(page_s, 0.5):.1f} s each), and every run needs one more "
             f"request for its job timings ({MAX_WORKERS} in flight at a time). Everything lands in the local SQLite "
             "cache, so this full pass happens once per repository — later launches fetch only new runs and show "
             "charts immediately.\n\n",
-            style=p.muted_hex,
+            style=p.muted,
         )
 
         # -- steps
         for idx, (key, label) in enumerate(self.FIRST_SYNC_STEPS):
             if idx < current:
-                glyph, style = "✓", p.success_hex
+                glyph, style = "✓", p.success
             elif idx == current:
-                glyph, style = "▶", p.primary_hex
+                glyph, style = "▶", p.primary
             else:
-                glyph, style = "·", p.muted_hex
+                glyph, style = "·", p.muted
             out.append(f"  {glyph}  ", style=f"bold {style}")
-            out.append(f"{label:<22}", style=("bold " if idx == current else "") + (style if idx <= current else p.muted_hex))
+            out.append(f"{label:<22}", style=("bold " if idx == current else "") + (style if idx <= current else p.muted))
             out.append(self._first_sync_step_detail(key, idx, current, s, step_eta.get(key), page_s, detail_rate),
-                       style=p.muted_hex if idx != current else "")
+                       style=p.muted if idx != current else "")
             out.append("\n")
 
         # -- overall bar: elapsed vs elapsed + remaining
@@ -4886,21 +5461,21 @@ class GHAExplorerApp(App):
         out.append("\n  ")
         if frac is None:
             out.append("╌" * bar_w, style="#3A3450")
-            out.append("  estimating…", style=p.muted_hex)
+            out.append("  estimating…", style=p.muted)
         else:
             filled = int(round(min(1.0, frac) * bar_w))
-            out.append("━" * filled, style=p.primary_hex)
+            out.append("━" * filled, style=p.primary)
             out.append("╌" * (bar_w - filled), style="#3A3450")
             out.append(f"  {int(min(1.0, frac) * 100):>3}%", style="bold")
         out.append("\n")
         if wait := self._rate_limit_wait_text(s):
-            out.append(f"\n  ⏸  {wait}.", style=f"bold {p.warning_hex}")
+            out.append(f"\n  ⏸  {wait}.", style=f"bold {p.warning}")
         elif s["phase"] in ("rate-limited", "error"):
-            out.append(f"\n  {s['message']}", style=p.warning_hex if s["phase"] == "rate-limited" else p.error_hex)
+            out.append(f"\n  {s['message']}", style=p.warning if s["phase"] == "rate-limited" else p.error)
         elif s["message"]:
-            out.append(f"\n  {s['message']}", style=p.muted_hex)
+            out.append(f"\n  {s['message']}", style=p.muted)
         if budget_note:
-            out.append(f"\n  {budget_note}", style=p.muted_hex)
+            out.append(f"\n  {budget_note}", style=p.muted)
         body.set_message(out)
 
     def _first_sync_step_detail(self, key: str, idx: int, current: int, s: dict, eta: float | None,
@@ -4947,8 +5522,8 @@ class GHAExplorerApp(App):
     def _drain_logs(self) -> None:
         view = self.query_one("#log-view", RichLog)
         level_colors = {
-            "DEBUG": "#7E7599", "INFO": self.palette.muted_hex, "WARNING": self.palette.warning_hex,
-            "ERROR": self.palette.error_hex, "CRITICAL": self.palette.error_hex,
+            "DEBUG": "#7E7599", "INFO": self.palette.muted, "WARNING": self.palette.warning,
+            "ERROR": self.palette.error, "CRITICAL": self.palette.error,
         }
         while UI_LOG.records:
             ts, level, msg = UI_LOG.records.popleft()
@@ -4966,20 +5541,21 @@ class GHAExplorerApp(App):
         p = self.palette
         phase = s["phase"]
         phase_colors = {
-            "done": p.success_hex, "error": p.error_hex, "rate-limited": p.error_hex, "idle": p.muted_hex,
+            "done": p.success, "error": p.error, "rate-limited": p.error, "idle": p.muted,
         }
         phase_text = RichText()
         labels = {"cache": "CACHE", "forward": "LIST", "details": "FETCH", "backfill": "BACKFILL", "gaps": "GAPS",
                   "done": "DONE", "error": "ERROR", "rate-limited": "LIMITED", "idle": "IDLE"}
         phase_text.append(f"{labels.get(phase, phase.upper()):<9}",
-                          style=f"bold {phase_colors.get(phase, p.primary_hex)}")
-        phase_text.append(s["message"] or "", style="")
+                          style=f"bold {phase_colors.get(phase, p.primary)}")
+        if not self.offline:
+            phase_text.append(s["message"] or "", style="")
         self.query_one("#sync-phase", Static).update(phase_text)
 
         gauge = self.query_one("#sync-progress", Gauge)
         if s["total"]:
             gauge.set_value(s["done"], s["total"], "runs" if phase == "details" else "runs (last batch)",
-                            color=p.primary_hex)
+                            color=p.primary)
         else:
             gauge.set_value(0, 0)
 
@@ -4988,86 +5564,95 @@ class GHAExplorerApp(App):
             end = s["finished_at"] or time.monotonic()
             elapsed = fmt_elapsed(end - s["started_at"])
         details = RichText()
-        details.append(f"New runs this sync: {s['new_runs']:,}\n")
-        details.append(f"Backfill windows:   {s['windows_done']}")
+        details.append(f"New runs    {s['new_runs']:,}\n")
+        details.append(f"Windows     {s['windows_done']}")
         if s["current_window"]:
-            details.append(f"  ({s['current_window']})", style=p.muted_hex)
-        details.append(f"\nElapsed:            {elapsed or '—'}")
-        details.append(f"\nRepo:               {self.current_repo or '—'}")
+            details.append(f"  ({s['current_window']})", style=p.muted)
+        details.append(f"\nElapsed     {elapsed or '—'}")
         self.query_one("#sync-details", Static).update(details)
 
         rl = rate_limit_view(s)
         api_status = self.query_one("#api-status", Static)
         rate_gauge = self.query_one("#rate-gauge", Gauge)
         if rl:
-            if rl["restored"]:
-                detail = "window reset — full budget available"
-            elif rl.get("reset"):
+            if rl.get("reset"):
                 detail = f"resets {fmt_reset(rl['reset'])}"
             else:
                 detail = ""
-            rate_gauge.set_value(rl["remaining"], rl["limit"], detail, color=p.success_hex, low_is_bad=True)
+            rate_gauge.set_value(rl["remaining"], rl["limit"], color=p.success, low_is_bad=True)
             age = f"{fmt_elapsed(rl['age_s'])} ago" if rl.get("age_s") is not None else "just now"
-            api_status.update(RichText(f"core bucket · from the last response's headers, {age}", style=p.muted_hex))
+            api_status.update(RichText(f"{rl['used']:,} used · {age}\n{detail}", style=p.muted))
         else:
             rate_gauge.set_value(0, 0)
-            api_status.update(RichText("checking the budget…", style=p.muted_hex))
+            api_status.update(RichText("Offline" if self.offline else "Checking the budget…", style=p.muted))
         api_details = RichText()
         auth_label = {"env": "$GH_TOKEN", "gh CLI": "gh CLI login", "saved login": "built-in login",
                       "none": "not signed in"}.get(AUTH.source, AUTH.source)
         if AUTH.login:
             auth_label += f" ({AUTH.login})"
-        api_details.append(f"Auth:                {auth_label}\n")
-        api_details.append(f"Calls this session:  {s['api_calls']:,}\n")
-        api_details.append(f"Rate-limit retries:  {s['rate_limit_retries']}\n",
-                           style=p.warning_hex if s["rate_limit_retries"] else "")
-        api_details.append(f"Errors:              {s['api_errors']}",
-                           style=p.error_hex if s["api_errors"] else "")
+        api_details.append(f"Auth   {auth_label}\n")
+        api_details.append(f"REST attempts  {s['api_calls']:,}\n")
+        api_details.append(f"Unchanged 304  {s['api_unchanged']:,}\n")
+        api_details.append(f"Retries        {s['api_retries']:,}\n")
+        if s["detail_budget"] is not None:
+            api_details.append(f"Job calls left {s['detail_budget_left']:,} / {s['detail_budget']:,}\n")
+        api_details.append(f"Limit retries  {s['rate_limit_retries']}\n",
+                           style=p.warning if s["rate_limit_retries"] else "")
+        api_details.append(f"Errors         {s['api_errors']}",
+                           style=p.error if s["api_errors"] else "")
         if s["last_error"]:
-            api_details.append(f"\nLast error: {s['last_error'][:80]}", style=p.error_hex)
+            api_details.append(f"\nLast error: {s['last_error'][:80]}", style=p.error)
         self.query_one("#api-details", Static).update(api_details)
 
         # Cache card — cheap SQL, but only every ~2s
-        if int(time.monotonic() * 4) % 8 == 0 or not getattr(self, "_cache_card_drawn", False):
-            self._cache_card_drawn = True
+        if time.monotonic() >= self._next_cache_check:
+            self._next_cache_check = time.monotonic() + (2 if self.loading else 30)
             cache_details = RichText()
             if self.current_repo:
                 try:
                     c = cache_summary(self.current_repo)
                     cache_details.append(f"{self.current_repo}\n", style="bold")
-                    cache_details.append(f"Runs cached:   {c['repo_rows']:,}\n")
-                    cache_details.append(f"Span:          {c['oldest'] or '—'} → {c['newest'] or '—'}\n")
-                    cache_details.append("Backfill:      ")
+                    cache_details.append(f"{c['repo_rows']:,} runs cached\n")
+                    cache_details.append(f"{c['oldest'] or '—'} → {c['newest'] or '—'}\n")
+                    cache_details.append("Backfill ")
                     cache_details.append(
                         "complete\n" if c["backfill_complete"] else "incomplete\n",
-                        style=p.success_hex if c["backfill_complete"] else p.warning_hex,
+                        style=p.success if c["backfill_complete"] else p.warning,
                     )
-                    cache_details.append(f"All repos:     {c['total_rows']:,} runs / {c['repos']} repos\n")
-                    cache_details.append(f"Notes:         {c['notes']}\n")
-                    cache_details.append(f"DB size:       {fmt_bytes(c['db_bytes'])}\n")
-                    cache_details.append(f"Database:      {CACHE_DB}", style=p.muted_hex)
+                    cache_details.append(f"{c['total_rows']:,} runs / {c['repos']} {'repos' if c['repos'] != 1 else 'repo'}\n")
+                    cache_details.append(f"{c['notes']} notes · {fmt_bytes(c['db_bytes'])}")
                 except Exception:
                     log.debug("cache summary failed", exc_info=True)
-                    cache_details.append("unavailable", style=p.muted_hex)
+                    cache_details.append("unavailable", style=p.muted)
             else:
-                cache_details.append("no repo selected", style=p.muted_hex)
+                cache_details.append("no repo selected", style=p.muted)
             self.query_one("#cache-details", Static).update(cache_details)
+            self.query_one("#database-path", Static).update(f"Database  {CACHE_DB}")
 
     # -- Fetching --
 
     @work(thread=True, exit_on_error=False)
-    def fetch_data(self) -> list[RunData]:
+    def fetch_data(self, cached: list[RunData] | None = None) -> list[RunData]:
         repo = self.current_repo
         if not repo:
             return []
         force = self._force_backfill
         self._force_backfill = False
-        data = fetch_incremental(repo, force_backfill=force)
+        try:
+            data = fetch_incremental(repo, force_backfill=force, cached=cached)
+        finally:
+            close_cache()
         log.info("Fetch complete for %s: %d total runs", repo, len(data))
         return data
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
         if event.worker.name != "fetch_data":
+            return
+        if event.state in (WorkerState.SUCCESS, WorkerState.ERROR) and self._pending_repo:
+            self.loading = False
+            repo, self._pending_repo = self._pending_repo, None
+            self._leave_first_sync_layout()
+            self._use_repo(repo)
             return
         if event.state == WorkerState.SUCCESS:
             self._data_loaded(event.worker.result)
@@ -5110,10 +5695,11 @@ class GHAExplorerApp(App):
             self.loading = False
             self._update_status_bar(self._cache_status_text(), STATS.message or "Up to date")
             self._populate_sidebar()
+            self._next_cache_check = 0.0
             self._render_status(STATS.snapshot())
-            if data:
-                self._leave_first_sync_layout()
-            self.set_timer(0.1, self._render_all_tabs)
+            self._leave_first_sync_layout()
+            self._send_progress(None)
+            self.set_timer(0.1, self._render_active_tab)
             self._schedule_resume()
         except Exception:
             log.exception("Error in _data_loaded")
@@ -5123,6 +5709,14 @@ class GHAExplorerApp(App):
         event.stop()
         self.action_open_settings()
 
+    def _check_budget_age(self) -> None:
+        if not AUTH.token or time.monotonic() < self._next_probe:
+            return
+        view = rate_limit_view(STATS.snapshot())
+        if view is None or (view["age_s"] or 0) >= 60:
+            self._next_probe = time.monotonic() + 15
+            self._probe_api_budget()
+
     @on(Button.Pressed, "#api-refresh")
     def _on_api_refresh(self, event: Button.Pressed) -> None:
         event.stop()
@@ -5130,13 +5724,16 @@ class GHAExplorerApp(App):
 
     @work(thread=True, exclusive=True, group="budget-probe", exit_on_error=False)
     def _probe_api_budget(self) -> None:
-        """Free conditional request; its headers refresh the budget everywhere."""
-        probe_api_budget()
+        """Conditional request. A 304 does not spend primary quota."""
+        try:
+            probe_api_budget()
+        finally:
+            close_cache()
 
     @on(Button.Pressed, "#cache-refresh")
     def _on_cache_refresh(self, event: Button.Pressed) -> None:
         event.stop()
-        self._cache_card_drawn = False  # the next tick recounts
+        self._next_cache_check = 0.0  # the next tick recounts
 
     def _schedule_resume(self) -> None:
         """Runs were deferred to stay within the API budget: pick them up once the
@@ -5162,6 +5759,8 @@ class GHAExplorerApp(App):
         try:
             self.loading = False
             self._leave_first_sync_layout()
+            self._send_progress(None)
+            self._render_active_tab()
             STATS.phase = "error"
             STATS.message = error[-120:]
             STATS.finished_at = time.monotonic()
@@ -5172,14 +5771,22 @@ class GHAExplorerApp(App):
         except Exception:
             log.exception("Error displaying error message")
 
-    def _start_fetch(self) -> None:
+    def _start_fetch(self, cached: list[RunData] | None = None) -> None:
+        if self.offline:
+            self._force_backfill = False
+            self._use_repo(self.current_repo)
+            self.notify("Reloaded local cache")
+            return
         if self.loading:
             self.notify("A sync is already running.", severity="warning", timeout=3)
+            return
+        if not AUTH.token:
+            self.push_screen(LoginScreen(), self._on_reauth)
             return
         self.loading = True
         STATS.reset_for_sync()
         self._update_status_bar(self._cache_status_text(), "Refreshing...")
-        self.fetch_data()
+        self.fetch_data(cached)
 
     def action_refresh(self) -> None:
         self._start_fetch()
@@ -5188,6 +5795,9 @@ class GHAExplorerApp(App):
         """Re-run backfill and re-check every gap, even ones previously verified as quiet."""
         if self.loading:
             self.notify("A sync is already running.", severity="warning", timeout=3)
+            return
+        if self.offline:
+            self.notify("Restart without --offline to sync from GitHub.")
             return
         self._force_backfill = True
         self.notify("Full rescan: re-walking history back to repo creation.", timeout=4)
@@ -5212,7 +5822,7 @@ class GHAExplorerApp(App):
         self.selected_timerange = CUSTOM_RANGE
         self._populate_sidebar()
         self._save_filters()
-        self._render_all_tabs()
+        self._render_active_tab()
         log.info("Custom time range %s → %s", *self._custom_range)
 
     @on(TrendChart.ZoomSelected)
@@ -5246,10 +5856,11 @@ class GHAExplorerApp(App):
             self._use_repo(self.current_repo)
             return
         self._config = load_repo_config(self.current_repo)
+        self._notes = notes_list(self.current_repo)
+        ensure_branch_inclusion(self._config, self.runs)
         self._view_runs = apply_repo_config(self.runs, self._config)
         self._populate_sidebar()
-        self.call_after_refresh(self._render_all_tabs)  # main screen is just back: let it lay out first
-        ensure_branch_inclusion(self._config, self.runs)
+        self.call_after_refresh(self._render_active_tab)  # main screen is just back: let it lay out first
         log.info("Repo settings applied: %d groups, %d/%d excluded workflows/jobs, %d branches included",
                  len(self._config.job_groups), len(self._config.excluded_workflows),
                  len(self._config.excluded_jobs), len(self._config.included_branches or []))
@@ -5266,9 +5877,13 @@ class GHAExplorerApp(App):
     def _on_notes_closed(self, changed: bool | None) -> None:
         self._notes = notes_list(self.current_repo)
         if changed:
-            self._render_trends()
+            self._render_active_tab()
 
     def action_close_bubbles(self) -> None:
+        if self.focused is self.query_one("#run-search", Input):
+            self.query_one("#run-search", Input).value = ""
+            self.query_one("#runs-table").focus()
+            return
         for bubble in self.screen.query(NoteBubble):
             bubble.remove()
 
@@ -5317,14 +5932,12 @@ class GHAExplorerApp(App):
 
     # -- Rendering --
 
-    def _render_all_tabs(self) -> None:
-        try:
-            t0 = time.monotonic()
+    def _render_active_tab(self) -> None:
+        active = self.query_one("#content", ContentSwitcher).current
+        if active == "trends":
             self._render_trends()
+        elif active == "runs-tab":
             self._render_runs_table()
-            log.debug("All tabs rendered in %.2fs", time.monotonic() - t0)
-        except Exception:
-            log.exception("Error in _render_all_tabs")
 
     def _workflow_names(self) -> list[str]:
         counts: dict[str, int] = {}
@@ -5410,16 +6023,9 @@ class GHAExplorerApp(App):
         })
 
     def _content_width(self) -> int:
-        """Columns available for a chart: the Trends body's content width once laid
-        out, else derived from the sidebar/strip width plus the scroll pane's
-        2-column scrollbar and the body's 1-column padding on each side."""
-        try:
-            width = self.query_one("#trends-body").content_size.width
-        except Exception:
-            width = 0
-        if width <= 0:  # not laid out yet: sidebar/strip + 1 scrollbar column + 2 body padding
-            width = self.size.width - (self.SIDEBAR_WIDTH if self._sidebar_visible else self.STRIP_WIDTH) - 3
-        return max(width, 60)
+        """Subtract the sidebar, scrollbar and chart padding even before layout."""
+        sidebar = self.SIDEBAR_WIDTH if self._sidebar_visible else self.STRIP_WIDTH
+        return max(32, self.size.width - sidebar - 3)
 
     def _fit_tabs(self) -> None:
         """Shrink the Tabs strip to its labels so the underline doesn't run past them."""
@@ -5437,12 +6043,10 @@ class GHAExplorerApp(App):
             sidebar.display = visible
         for strip in self.query(".sidebar-strip"):
             strip.display = not visible
-        # Expanded: centre the 3-wide "<" on the sidebar's border line (col width-1).
-        # Collapsed: the gutter is one column, so ">" starts at the left edge.
         for btn in self.query(".sidebar-toggle"):
             btn.label = "<" if visible else ">"
             btn.tooltip = "Collapse filters (f)" if visible else "Show filters (f)"
-            btn.styles.offset = (self.SIDEBAR_WIDTH - 2 if visible else 0, 0)
+            btn.styles.offset = (self.SIDEBAR_WIDTH - 3 if visible else 0, 0)
 
     @on(Button.Pressed, ".sidebar-toggle")
     def _on_sidebar_button(self, event: Button.Pressed) -> None:
@@ -5456,7 +6060,7 @@ class GHAExplorerApp(App):
         self._apply_sidebar_visibility()
         settings_set(GLOBAL_SCOPE, "sidebar_visible", self._sidebar_visible)
         if self.runs:
-            self.call_after_refresh(self._render_all_tabs)  # re-render once the layout has the new width
+            self.call_after_refresh(self._render_active_tab)  # re-render once the layout has the new width
 
     def _plot_height(self, fraction: float = 0.5, minimum: int = 12) -> int:
         available = max(self.size.height - 7, 20)
@@ -5464,12 +6068,20 @@ class GHAExplorerApp(App):
 
     def on_resize(self, event) -> None:
         """Re-render charts when the terminal is resized (debounced)."""
-        if self._resize_timer is not None:
-            self._resize_timer.stop()
+        if self._chart_resize_timer is not None:
+            self._chart_resize_timer.stop()
+        if self.is_mounted:
+            self._chart_resize_timer = self.set_timer(0.15, self._after_resize)
+
+    def _after_resize(self) -> None:
+        footer = self.query_one("#main-footer", Footer)
+        footer.compact = self.size.width < 100
+        footer.set_class(self.size.width < 90, "narrow")
         for sidebar in self.query(FilterSidebar):
             sidebar.fit_lists()
-        if self.runs:
-            self._resize_timer = self.set_timer(0.15, self._render_all_tabs)
+        self._update_status_bar(self._cache_status_text(), getattr(self, "_status_parts", ("", ""))[1])
+        if self.runs and self.query_one("#content", ContentSwitcher).current == "trends":
+            self._render_trends()
 
     # -- Filter events --
 
@@ -5485,7 +6097,7 @@ class GHAExplorerApp(App):
         self._custom_range = None  # picking a preset resets the Custom button
         self._populate_sidebar()
         self._save_filters()
-        self._render_all_tabs()
+        self._render_active_tab()
 
     @on(OptionList.OptionHighlighted, ".workflow-select")
     def on_workflow_selected(self, event: OptionList.OptionHighlighted) -> None:
@@ -5493,7 +6105,7 @@ class GHAExplorerApp(App):
             self.selected_workflow = str(event.option.id)
             self._populate_sidebar()  # re-scopes the job list
             self._save_filters()
-            self._render_all_tabs()
+            self._render_active_tab()
 
     @on(OptionList.OptionHighlighted, ".job-select")
     def on_job_selected(self, event: OptionList.OptionHighlighted) -> None:
@@ -5501,7 +6113,7 @@ class GHAExplorerApp(App):
             self.selected_job = str(event.option.id)
             self._save_filters()
             try:
-                self._render_trends()
+                self._render_active_tab()
             except Exception:
                 log.exception("Error rendering trends for job %s", self.selected_job)
 
@@ -5509,7 +6121,7 @@ class GHAExplorerApp(App):
     def on_branch_changed(self, event: SelectionList.SelectedChanged) -> None:
         self._selected_branches = set(event.selection_list.selected)
         self._save_filters()
-        self._render_all_tabs()
+        self._render_active_tab()
 
     @on(Checkbox.Changed, ".y-from-zero")
     def on_y_axis_changed(self, event: Checkbox.Changed) -> None:
@@ -5526,11 +6138,15 @@ class GHAExplorerApp(App):
         self.query_one(ContentSwitcher).current = tab_id
         settings_set(GLOBAL_SCOPE, "active_tab", tab_id)
         if tab_id == "status-tab":
-            self._cache_card_drawn = False
+            self._next_cache_check = 0.0
             self._render_status(STATS.snapshot())
-        elif self.runs:
+        else:
             # Sync this tab's sidebar with changes made on the other data tab
             self._populate_sidebar()
+            self.call_after_refresh(self._render_active_tab)
+            if tab_id == "runs-tab":
+                self.query_one("#run-search" if self._focus_search else "#runs-table").focus()
+                self._focus_search = False
 
     def _get_selected_branches(self) -> set[str]:
         return set(self._selected_branches)
@@ -5587,6 +6203,8 @@ class GHAExplorerApp(App):
         p = self.palette
         job_notes = notes_for_job(self._notes, job_name, self._config)
         self._render_notes_button(len(job_notes))
+        metrics = self.query_one("#metrics")
+        metrics.display = False
         if not filtered:
             self.query_one("#trends-stats", Static).update("")
             self._plot_run_dates = []
@@ -5595,18 +6213,6 @@ class GHAExplorerApp(App):
 
         w = self._content_width()
         parts: list = []
-
-        durs = [r.total_duration_s for r in filtered] if is_pipeline else get_job_durations(filtered, job_name)
-        s = stats_summary(durs)
-        self.query_one("#trends-stats", Static).update(
-            f"[bold {p.primary_hex}]{job_name}[/]  "
-            f"Avg: [{p.success_hex}]{s['avg']}[/]  "
-            f"Med: {s['median']}  "
-            f"Min: {s['min']}  "
-            f"Max: [{p.error_hex}]{s['max']}[/]  "
-            f"Std: {s['stdev']}  "
-            f"[{p.muted_hex}]({s['count']} runs)[/]"
-        )
 
         # Runs that actually appear on the x axis (a job may not exist in every run);
         # notes are positioned against this same list so markers line up.
@@ -5634,60 +6240,64 @@ class GHAExplorerApp(App):
                     flags[i] = bad
             hidden_outliers = sum(flags)
             plot_runs = [r for r, bad in zip(plot_runs, flags) if not bad]
-            durs = [r.total_duration_s for r in plot_runs] if is_pipeline else get_job_durations(plot_runs, job_name)
-            s = stats_summary(durs)
-            self.query_one("#trends-stats", Static).update(
-                f"[bold {p.primary_hex}]{job_name}[/]  "
-                f"Avg: [{p.success_hex}]{s['avg']}[/]  "
-                f"Med: {s['median']}  "
-                f"Min: {s['min']}  "
-                f"Max: [{p.error_hex}]{s['max']}[/]  "
-                f"Std: {s['stdev']}  "
-                f"[{p.muted_hex}]({s['count']} runs · {hidden_outliers} outliers hidden)[/]"
-            )
+        if not plot_runs:
+            self.query_one("#trends-stats", Static).update(RichText(plain(job_name)))
+            self._plot_run_dates = []
+            body.set_message("No timings for this job. Try another branch or date range.")
+            return
+        durations = ([r.total_duration_s for r in plot_runs] if is_pipeline
+                     else get_job_durations(plot_runs, job_name))
+        summary = stats_summary(durations)
+        title = RichText(plain(job_name), style=f"bold {p.primary}")
+        title.append(f"  /  {len(plot_runs):,} runs", style=p.muted)
+        if hidden_outliers:
+            title.append(f"  ·  {hidden_outliers:,} outliers hidden", style=p.warning)
+        self.query_one("#trends-stats", Static).update(title)
+        metrics.display = True
+        for key, label in (("avg", "Mean"), ("median", "Median"), ("p95", "P95"),
+                           ("min", "Min"), ("max", "Max"), ("stdev", "Std dev")):
+            metric = self.query_one(f"#metric-{key}", Static)
+            value = RichText(label + "\n", style=p.muted)
+            value.append(summary[key], style="bold " + (p.success if key == "median" else p.primary))
+            metric.update(value)
         positioned = note_x_positions(plot_runs, job_notes)
-        note_rgb = _hex_to_rgb(p.error_hex)
         self._plot_run_dates = [r.created_at for r in plot_runs]
         geoms: dict[int, ChartGeometry | None] = {}
 
-        def draw_notes(plt, y_top: float) -> None:
+        span = x_span_days(self._plot_run_dates)
+
+        def add_chart(chart: RichText) -> None:
+            geom = geoms[len(parts)] = chart_geometry(chart)
+            parts.append(attach_note_markers(chart, geom, positioned, span, p.error))
+
+        def draw_notes(plt) -> None:
             for x, note in positioned:
-                rgb = _hex_to_rgb(note.color) if note.color else note_rgb
+                rgb = _hex_to_rgb(note.color) if note.color else p.note_rgb
                 plt.vline(x, rgb)
-                plt.text(NOTE_MARKER, x, y_top, rgb)
 
         try:
             def plot_trend(plt):
-                values = []
-                for run in plot_runs:
-                    if is_pipeline:
-                        values.append(run.total_duration_s / 60.0)
-                    else:
-                        values.append(mean(j.duration_s for j in run.jobs if j.base_name == job_name) / 60.0)
-                if not values:
-                    plt.title(f"No data for {job_name}")
-                    return
+                values = [d / 60 for d in durations]
                 xs = [time_to_x(self._plot_run_dates, r.created_at) or 0.0 for r in plot_runs]
-                plt.xlim(0, x_span_days(self._plot_run_dates))
+                plt.xlim(0, span)
                 plt.plot(xs, values, p.series[0], label="duration")
                 window = self._config.rolling_window
                 if len(values) >= max(3, window):
                     rolling = [mean(values[max(0, i - window + 1):i + 1]) for i in range(len(values))]
-                    plt.plot(xs, rolling, p.series[1], label="rolling avg")
-                plt.xticks(*date_ticks(self._plot_run_dates))
-                top = plt.yaxis(values, self._y_starts_zero())
-                draw_notes(plt, top)
-                plt.title(f"{job_name} Duration Trend (minutes)")
-                plt.ylabel("Minutes")
+                    plt.plot(xs, rolling, p.series[1], label=f"{window}-run mean")
+                plt.xticks(*date_ticks(self._plot_run_dates, max_ticks=max(2, (w - 10) // 13)))
+                plt.yaxis(values, self._y_starts_zero())
+                draw_notes(plt)
+                plt.title("Duration  /  minutes")
 
-            chart = render_plot(plot_trend, w, self._plot_height(0.5), p)
-            geoms[len(parts)] = chart_geometry(chart)
-            parts.append(attach_note_markers(chart, [n for _, n in positioned], p.error_hex))
+            chart = render_plot(plot_trend, w, self._plot_height(0.60 if is_pipeline else 0.50), p)
+            add_chart(chart)
         except Exception:
             log.exception("Error rendering trend plot for %s", job_name)
-            parts.append(f"[{p.error_hex}]Error rendering trend chart — see gha_explorer.log[/]")
+            parts.append(f"[{p.error}]Error rendering trend chart — see gha_explorer.log[/]")
 
         if is_pipeline:
+            parts.extend(["", ranked_jobs(plot_runs, w, p)])
             body.set_content(parts, geoms)
             return
 
@@ -5710,91 +6320,110 @@ class GHAExplorerApp(App):
                     )
                     runs_with_job = plot_runs
                     member_xs = [time_to_x(self._plot_run_dates, r.created_at) or 0.0 for r in runs_with_job]
-                    plt.xlim(0, x_span_days(self._plot_run_dates))
+                    plt.xlim(0, span)
                     all_ys: list[float] = []
                     for ci, key in enumerate(shard_keys):
-                        ys = []
-                        for r in runs_with_job:
+                        xs, ys = [], []
+                        for x, r in zip(member_xs, runs_with_job):
                             sd = [j.duration_s for j in r.jobs if j.base_name == job_name and j.matrix_key == key]
-                            ys.append(sd[0] / 60.0 if sd else 0)
+                            if sd:
+                                xs.append(x)
+                                ys.append(mean(sd) / 60.0)
                         if not ys:
                             continue
                         if len(ys) >= 5:
                             window = max(self._config.rolling_window, len(ys) // 40)
                             ys = [mean(ys[max(0, i - window + 1):i + 1]) for i in range(len(ys))]
                         all_ys.extend(ys)
-                        plt.plot(member_xs, ys, p.series[ci % len(p.series)], label=key)
-                    plt.xticks(*date_ticks(self._plot_run_dates))
-                    top = plt.yaxis(all_ys, self._y_starts_zero()) if all_ys else 1.0
-                    draw_notes(plt, top)
-                    plt.title(f"{job_name} — Group Members (minutes, rolling avg)")
-                    plt.ylabel("Minutes")
+                        plt.plot(xs, ys, p.series[ci % len(p.series)], label=key)
+                    plt.xticks(*date_ticks(self._plot_run_dates, max_ticks=max(2, (w - 10) // 13)))
+                    plt.yaxis(all_ys, self._y_starts_zero())
+                    draw_notes(plt)
+                    plt.title("Group members  /  rolling mean in minutes")
 
                 chart = render_plot(plot_shards, w, self._plot_height(0.4), p)
-                geoms[len(parts)] = chart_geometry(chart)  # same time axis: draggable too
-                parts.append(attach_note_markers(chart, [n for _, n in positioned], p.error_hex))
+                add_chart(chart)
             except Exception:
                 log.exception("Error rendering shard plot for %s", job_name)
-                parts.append(f"[{p.error_hex}]Error rendering shard chart — see gha_explorer.log[/]")
+                parts.append(f"[{p.error}]Error rendering shard chart — see gha_explorer.log[/]")
 
         # Key step durations
         try:
             by_step = get_step_durations_by_name(plot_runs, job_name)
-            step_avgs = sorted(
-                ((name, mean(durs)) for name, durs in by_step.items() if mean(durs) > 5),
-                key=lambda t: -t[1],
-            )
+            step_avgs = sorted(((mean(durs), name, len(durs)) for name, durs in by_step.items()), reverse=True)
+            step_avgs = [row for row in step_avgs if row[0] > 5]
             if step_avgs:
-                parts.append("")
-
-                def plot_steps(plt):
-                    plt.bar([n[:40] for n, _ in step_avgs], [a for _, a in step_avgs], p.series[0])
-                    plt.yaxis([a for _, a in step_avgs], from_zero=True)
-                    plt.title(f"{job_name} — Avg Step Durations (seconds)")
-                    plt.ylabel("Seconds")
-
-                parts.append(render_plot(plot_steps, w, self._plot_height(0.35, 10), p))
+                parts.extend(["", duration_bars(step_avgs, w, p, steps=True)])
         except Exception:
             log.exception("Error rendering step durations for %s", job_name)
-            parts.append(f"[{p.error_hex}]Error rendering steps chart — see gha_explorer.log[/]")
+            parts.append(f"[{p.error}]Error rendering steps chart — see gha_explorer.log[/]")
 
         body.set_content(parts, geoms)
 
     # -- Runs tab --
 
+    def action_search_runs(self) -> None:
+        if self.query_one("#content", ContentSwitcher).current == "runs-tab":
+            self.query_one("#run-search").focus()
+        else:
+            self._focus_search = True
+            self.action_tab_runs()
+
+    @on(Input.Changed, "#run-search")
+    def _search_changed(self) -> None:
+        if self._search_timer:
+            self._search_timer.stop()
+        self._search_timer = self.set_timer(0.15, self._render_active_tab)
+
+    @on(Input.Submitted, "#run-search")
+    def _focus_results(self) -> None:
+        self.query_one("#runs-table", DataTable).focus()
+
+    @on(DataTable.RowSelected, "#runs-table")
+    def _show_run(self, event: DataTable.RowSelected) -> None:
+        if event.cursor_row < len(self._displayed_runs):
+            self.push_screen(RunScreen(self.current_repo, self._displayed_runs[event.cursor_row]))
+
     def _render_runs_table(self) -> None:
-        try:
-            table = self.query_one("#runs-table", DataTable)
-            table.clear(columns=True)
-            table.zebra_stripes = True
-            table.cursor_type = "row"
+        table = self.query_one("#runs-table", DataTable)
+        previous = self._displayed_runs
+        selected = previous[table.cursor_row].run_id if table.cursor_row < len(previous) else None
+        table.clear(columns=True)
+        query = self.query_one("#run-search", Input).value.casefold().strip()
+        filtered = self._get_filtered_runs()
+        self._displayed_runs = runs = [
+            r for r in reversed(filtered)
+            if not query or query in f"{r.title} {r.branch} {r.workflow} {r.run_id}".casefold()
+        ]
+        hint = "  ↵ Details" if runs and self.size.width >= 90 else ""
+        self.query_one("#run-count", Static).update(f"{len(runs):,} runs{hint}")
+        if not runs:
+            table.add_column("No matches. Change filters or clear the search.")
+            return
 
-            filtered = self._get_filtered_runs()
-            if not filtered:
-                return
-
-            job_counts: dict[str, int] = {}
-            for r in filtered:
-                for j in r.jobs:
-                    job_counts[j.base_name] = job_counts.get(j.base_name, 0) + 1
-            job_cols = sorted(job_counts, key=lambda n: -job_counts[n])
-
-            show_workflow = self.selected_workflow == "All workflows"
-            columns = ["Date", "Branch"] + (["Workflow"] if show_workflow else []) + ["Title", "Total", *job_cols]
-            table.add_columns(*columns)
-
-            for run in reversed(filtered):
-                def _avg(base_name, r=run):
-                    durs = [j.duration_s for j in r.jobs if j.base_name == base_name]
-                    return fmt_duration(mean(durs)) if durs else "-"
-
-                row = [run.created_at.strftime("%Y-%m-%d %H:%M"), run.branch]
-                if show_workflow:
-                    row.append((run.workflow or "(unknown)")[:24])
-                row += [run.title[:45], fmt_duration(run.total_duration_s), *[_avg(col) for col in job_cols]]
-                table.add_row(*row)
-        except Exception:
-            log.exception("Error rendering runs table")
+        counts: dict[str, int] = {}
+        for r in runs:
+            for j in r.jobs:
+                counts[j.base_name] = counts.get(j.base_name, 0) + 1
+        jobs = sorted(counts, key=lambda name: (name != self.selected_job, -counts[name]))
+        show_workflow = self.selected_workflow == "All workflows"
+        columns = ["Date (UTC)", "Total", "Branch"] + (["Workflow"] if show_workflow else []) + ["Title", *jobs]
+        table.add_columns(*(RichText(plain(col)) for col in columns))
+        cursor = 0
+        duration_color = self.palette.primary
+        for i, run in enumerate(runs):
+            if run.run_id == selected:
+                cursor = i
+            times = job_times(run)
+            url = github_url(self.current_repo, run.run_id)
+            row = [RichText(run.created_at.strftime("%Y-%m-%d %H:%M"), style=RichStyle(link=url)),
+                   RichText(fmt_duration(run.total_duration_s), style=duration_color),
+                   RichText(plain(run.branch))]
+            if show_workflow:
+                row.append(RichText(plain(workflow_label(run))[:24]))
+            row.append(RichText(plain(run.title)[:45]))
+            table.add_row(*row, *(fmt_duration(times[j]) if j in times else "–" for j in jobs))
+        table.move_cursor(row=cursor, animate=False)
 
     # -- Tab actions --
 
@@ -5820,6 +6449,10 @@ def main():
         "--theme",
         help="Textual theme name (default: gha-lavender). Any built-in works, e.g. catppuccin-mocha, nord.",
     )
+    parser.add_argument("--offline", action="store_true", help="Browse local cache without signing in or syncing.")
+    parser.add_argument("--progress", choices=["auto", "always", "never"], default="auto",
+                        help="Show native terminal sync progress (OSC 9;4, default auto).")
+    parser.add_argument("--backup", type=Path, metavar="FILE", help="Save a verified SQLite snapshot to a new file and exit.")
     parser.add_argument("--version", action="version", version=f"gha-explorer {__version__}")
     parser.add_argument(
         "--logout", action="store_true",
@@ -5827,9 +6460,17 @@ def main():
     )
     parser.add_argument(
         "--data-dir", action="store_true",
-        help=f"Print the data directory (cache.db, log) and exit. Currently: {DATA_DIR}",
+        help=f"Print the data directory (gha-explorer.db, log) and exit. Currently: {DATA_DIR}",
     )
     args = parser.parse_args()
+    if args.repo and not re.fullmatch(r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+", args.repo):
+        parser.error("--repo must be a GitHub owner/name")
+    if args.backup:
+        try:
+            print(f"Backup verified at {backup_database(args.backup)}")
+        except (OSError, sqlite3.Error) as exc:
+            parser.error(str(exc))
+        return
     if args.data_dir:
         print(DATA_DIR)
         return
@@ -5840,13 +6481,18 @@ def main():
 
     log.info("=" * 60)
     log.info("Starting GHA Explorer %s (data dir: %s)", __version__, DATA_DIR)
+    app = GHAExplorerApp(initial_repo=args.repo, theme_name=args.theme, offline=args.offline, progress=args.progress)
     try:
-        GHAExplorerApp(initial_repo=args.repo, theme_name=args.theme).run()
+        app.run()
     except Exception:
         log.exception("Unhandled exception — app crashed")
         print(f"\nGHA Explorer crashed. See log: {LOG_FILE}")
         raise
     finally:
+        if app._last_progress:  # driver has shut down after an exceptional exit
+            sys.__stderr__.write(progress_sequence(None))
+            sys.__stderr__.flush()
+        close_cache()
         log.info("App exited")
 
 

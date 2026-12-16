@@ -2,14 +2,16 @@
 
 A terminal UI for exploring GitHub Actions workflow timing data. Fetches successful workflow runs from any repo you have access to straight from the GitHub API, caches everything locally in SQLite, and shows interactive trend charts of pipeline and job durations.
 
-![Hero screenshot](docs/images/hero.png)
+![Pipeline duration chart and longest jobs for a sample project](docs/images/trends.svg)
 
 ## Features
 
 - **Incremental sync** — on launch, cached data displays instantly, then new runs fetch in the background. No re-fetching what you already have.
 - **Multi-repo support** — switch between any repo you own or have access to. All data lives in a single local cache DB.
 - **Dynamic discovery** — workflows, jobs, and matrix shards all auto-detected from your actual run history. Nothing hardcoded.
-- **Trend charts** — duration trends with rolling averages, per-job and pipeline-wide.
+- **Trend charts** — view per-job and pipeline durations with rolling averages, median, P95 and the longest jobs ranked by median duration. P95 uses the nearest rank.
+- **Step timings** — select a job to see steps averaging over five seconds, with a labeled bar, mean time and run count for each step.
+- **Run inspector** — press `/` to search the filtered runs and Enter to inspect a run’s successful jobs and steps from the cache.
 - **Job groups** — combine matrix shards (`Tests (1)`, `Tests (2)`) or a renamed job into one entry; grouped jobs get a per-member breakdown chart.
 - **Per-repo settings** — full-screen Settings page (`,` or `⚙ Settings`): job groups (create, edit, rename — exclusions and notes follow a rename), and include/exclude tables for workflows, jobs and branches with Include all / Exclude all. Workflows and jobs are opt-out (everything included until you exclude it); branches are opt-in (a repo starts with its long-lived branches — main, develop… — and newly seen branches stay excluded until you include them, since branches are created constantly). Excluding a workflow removes its runs, and therefore its jobs.
 - **Outlier filter** — optional Hampel filter (rolling median + MAD) hides transient spikes — a stuck queue, a flaky runner — from the trend charts while keeping lasting duration changes visible. Tune sensitivity and window in Settings → General.
@@ -24,7 +26,7 @@ A terminal UI for exploring GitHub Actions workflow timing data. Fetches success
 
 ## Requirements
 
-- [`uv`](https://github.com/astral-sh/uv) — provides `uvx`; it fetches Python 3.11+ and the dependencies for you
+- [`uv`](https://github.com/astral-sh/uv) runs the checkout on Python 3.15 and installs its dependencies. The package supports Python 3.11 and later.
 - Charts use [plotext 6](https://pypi.org/project/plotext/), which ships compiled wheels for macOS (Intel/Apple silicon), Linux (x86_64/aarch64) and Windows x86_64; other platforms need a C compiler to build it
 - A GitHub account. The [`gh`](https://cli.github.com/) CLI is optional — see [Signing in](#signing-in).
 - On Windows, use Windows Terminal (or another modern terminal) for colours, glyphs and mouse support.
@@ -60,6 +62,33 @@ From a checkout, the single file still runs directly (it carries inline script m
 
 Run it inside a git checkout whose `origin` is on GitHub and it opens that repository. Otherwise the first launch shows a repo picker listing every repo you have access to; pick one and it starts fetching. Your last choice — plus filters, active tab and sidebar state — is remembered for launches outside a checkout. `s` switches repo at any time.
 
+### Offline use and backups
+
+From a checkout you can use the existing SQLite cache without signing in or contacting GitHub.
+
+```bash
+uv run --locked gha-explorer --offline
+uv run --locked gha-explorer --backup ~/gha-explorer-snapshot.db
+```
+
+Offline mode still saves settings and notes. Press `s` to pick a cached repository or `r` to reload from disk. To open the installed app’s cache from a checkout that has its own database, set `GHA_EXPLORER_HOME` to the installed app’s data directory.
+
+`--backup FILE` includes committed writes from the SQLite write-ahead log. It checks the result, refuses to overwrite a file and leaves the active database path unchanged. The snapshot includes private repository metadata, settings and notes. The login file is separate. To try a restore, set `GHA_EXPLORER_DB` to a working copy of the snapshot and launch with `--offline`.
+
+### Terminal integration
+
+The repository and run timestamps are terminal hyperlinks (OSC 8). The run inspector can also open the run in a browser or send its URL to the terminal clipboard (OSC 52). Clipboard access depends on your terminal settings.
+
+Ghostty, WezTerm and Windows Terminal can show native sync progress (OSC 9;4). Set `--progress always` to opt in on another compatible terminal or `--progress never` to disable it. Automatic detection skips tmux and screen. The Status tab works independently.
+
+### API usage
+
+The top bar separates this session’s REST request attempts from the remaining core quota reported by GitHub. Attempts include retries, redirects, pagination, verification and conditional requests. Browser sign-in exchanges use separate OAuth endpoints. Status shows the last sample’s age, reset countdown, retries, unchanged responses and remaining job allowance. The manual refresh button checks the quota with a conditional request. Automatic checks run when the sample is stale.
+
+GitHub’s quota can include other applications. An authenticated [conditional request](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests) that returns 304 counts as an attempt here and normally costs no primary quota.
+
+Ordinary syncs reserve half of the remaining quota for job requests when first observing a quota window. Each job page and retry draws from that allowance. The queue survives restarts and resumes after reset. Shift+R rechecks the entire history without the local allowance, while still respecting GitHub’s limits.
+
 ### Signing in
 
 Credentials are looked up in this order, and you're only asked if none apply:
@@ -91,18 +120,23 @@ Settings → General has a **Database** section: change the file's path (to rena
 | `Esc` | Close an open note bubble |
 | `1` | Trends tab |
 | `2` | Runs tab |
+| `/` | Search runs by title, workflow, branch or run ID |
+| `Enter` | Focus search results, then inspect the selected run |
+| `c` / `o` | Copy the run URL or open GitHub from the inspector |
 | `3` | Status tab (sync progress, API rate limit, log) |
 
 ## Architecture
 
 The script is a single file (`gha_explorer.py`) — also packaged as the `gha-explorer` console script via `pyproject.toml` — with four layers:
 
-1. **Database (SQLite, WAL — `gha-explorer.db`)** — `run_jobs` stores the normalised run-list row + the raw `/actions/runs/{id}/jobs` JSON per `run_id`, keyed by repo; `sync_meta` records per repo whether backfill has reached the repo's creation date; `settings` holds sticky UI state and per-repo config (global and per-repo scopes, JSON values); `notes` holds timestamped annotations per repo, each scoped to all jobs or a list of jobs. Never re-fetches the same run.
-2. **Fetch** — GitHub REST API via stdlib `urllib` (no `gh` subprocesses): `/actions/runs` filtered by `status` and `created`, `/actions/runs/{id}/jobs`, `/user/repos`, `/rate_limit`. Incremental sync: forward-fetch runs newer than the newest cached run, then backfill backwards in 90-day windows until the repo's creation date. Every list call walks past the API's 1000-result cap by moving the upper date bound down and deduping, so busy windows don't silently drop runs. Once backfill completes it's skipped on later launches (`R` forces it). Auth is a token from `$GH_TOKEN`, `gh auth token`, or the in-app OAuth device flow (`resolve_token()`); a 401 mid-sync re-opens the sign-in dialog.
-3. **Aggregation** — stats (mean / median / min / max / stdev) and rolling averages for trend smoothing.
-4. **TUI (Textual + plotext)** — tabs with an inline sync status in the top bar, a filter sidebar inside the Trends/Runs tabs, ASCII charts, and a Status tab fed by a shared `SyncStats` object and an in-memory log handler. Charts plot one point per run, so notes are placed between the runs that bracket them, proportional to elapsed time; plotext draws the line and ⓘ, then the ⓘ is made clickable by attaching the note id as Rich style meta.
+1. **SQLite** stores raw run and job data, pending job requests, sync metadata, notes and settings. Successful writes remove their queue entry in the same transaction.
+2. **GitHub REST client** uses `urllib`, follows same-origin pagination, retries transient failures and reads quota headers from responses. Incremental sync overlaps the previous day to catch late completions and conditionally rechecks single-page listings. A full search walks backward from the oldest timestamp when GitHub caps a result set.
+3. **Aggregation** applies the repo’s branch, workflow and job settings before computing summaries. Group members contribute a single mean timing per run. Missing members are omitted from their own rolling averages.
+4. **Textual and plotext** render the active tab. The time axis uses elapsed days, shared by the plot, annotation markers and drag-to-zoom. Background sync shares counters with the UI through `SyncStats`.
 
-Everything is derived from the data itself — no hardcoded workflow, job, or branch names, and no automatic grouping: matrix shards appear as separate jobs until you put them in a Group. Repo settings (groups, exclusions, rolling window) are applied on top of the cached runs (`apply_repo_config`) before anything is filtered or charted.
+## Development
+
+Run the regression suite with `uv run --locked python -m unittest discover -s tests`. It uses temporary SQLite files, mocked HTTP responses and Textual’s headless pilot. Build locally with `uv build`.
 
 ## License
 
